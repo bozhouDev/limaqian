@@ -44,8 +44,8 @@
   - **PDF 导出**：保留原文档矢量文字与清晰度，直接叠加高分辨率签名图层与嵌入式 CJK/Latin 文本。
   - **Word (`.docx`) 导出**：通过原生浮动锚点图层（`wp:anchor`）精确叠放，原合同段落、表格、页眉页脚与分页纹丝不动（支持 `.docx` 与 `.doc` 自动标准化）。
   - **留空安全**：内容为空的日期/文本框导出时自动忽略，绝不在合同上残留空白框线。
-- **🤖 原生 AI Agent Skill 闭环**：内置零依赖 Node.js CLI（`skill/quick-sign/`），支持任何支持 Agent Skills 的 AI 工具直接调用，实现自动识位、终端二维码签字、增量微调与无损回传。
-- **🔒 免登录与阅后即焚**：无需账号、不存历史签名库、双 Token 权限隔离、纯本地离线字体零外链、24 小时自动物理销毁并支持一键立即销毁。
+- **🤖 原生 AI Agent Skill 闭环 + 本机签名库**：内置零依赖 Node.js CLI（`skill/quick-sign/`），支持任何支持 Agent Skills 的 AI 工具直接调用，实现自动识位、终端二维码签字、增量微调与无损回传；还支持将常用手写签名与签署资料保存在本机 `~/.quicksign/`（与 Skill 及 Git 仓库完全隔离），下次签合同经你确认即可免扫码一键复用。
+- **🔒 免登录与零云端历史留存**：无需账号、云端不沉淀历史签名库（网页端本机浏览器缓存与 Skill 本机签名库均为**显式同意 Opt-in**、仅存本机、随时可清）、双 Token 权限隔离、纯本地离线字体零外链、24 小时自动物理销毁并支持一键立即销毁。
 
 ---
 
@@ -79,9 +79,10 @@
 
 1. **上传合同**：拖入 `.pdf`、`.docx` 或 `.doc` 文件（单文件最大 25 MB、最多 100 页）。
 2. **放置控件**：在合同对应页面点放「手写签名框」「日期框」「自由文本框」或「勾选符 ✓」，日期支持一键填今天。
-3. **手机手写或生成艺术签名**：
+3. **手机手写、生成艺术签名或复用本机缓存**：
    - 用手机相机 / 微信扫右侧二维码流畅手写并核对落点；
-   - 或直接点「直接生成艺术签名」，输入姓名挑选「一笔签 / 商务行书」等风格一键上合同。
+   - 或直接点「直接生成艺术签名」，输入姓名挑选「一笔签 / 商务行书」等风格一键上合同；
+   - **可选本机浏览器缓存（Opt-in）**：默认**不自动保存**历史签名；仅当你主动点击「存到本机浏览器」或勾选保存复选框时，才将透明 PNG 缓存在当前浏览器 `localStorage`（最多 5 个，按最近使用 LRU 自动淘汰，支持单个删除或一键清空），下次可直接点击一键复用，数据绝不上传云端持久化。
 4. **导出并清理**：下载已签 PDF 或 Word（`.docx`），完成后可点击右上角「立即销毁云端文件」，或等待 24 小时后系统自动物理清除。
 
 ---
@@ -119,11 +120,20 @@ export QUICKSIGN_API_URL="https://limaqian.ink"
 > 「帮我签一下桌面上的 `合作协议.docx`，我是乙方，日期填今天，正楷姓名填林清晏。」
 
 AI 会自动按 `SKILL.md` 完成整套闭环：
-1. **上传与缓存渲染图**：调用 `quicksign.mjs upload` 上传合同并拉取每页预览图与文本块坐标。
-2. **图文双核验精准落位**：AI 结合读图能力与文本坐标，确认甲乙方栏位、首页生效日期、勾选框与末页签字栏，严格避免遮挡标签或越界。
-3. **生成终端二维码与工作台链接**：调用 `set-fields --qr` 写入全部图层，在对话中直接渲染可扫描的终端二维码、手机签字链接和电脑工作台微调链接。
-4. **增量修改不丢笔迹**：如果你补充说「把地址也加上，签名框往右挪一点」，AI 使用 `--patch` 增量更新，绝不覆盖你已写好的手写签名。
-5. **无损拉回本地并销毁云端**：你签完说一句「签好了，导出 PDF 和 Word 并销毁云端」，AI 自动把 `{原文件名}-已签署.pdf` / `{原文件名}-已签署.docx` 保存回原目录（自动防覆盖，绝不篡改原合同），并物理销毁云端会话。
+1. **上传、缓存渲染图并只读检测本机签名库**：调用 `quicksign.mjs upload` 上传合同、拉取每页预览图与文本块坐标，同时只读检查 `~/.quicksign/` 中已保存的本地签名与常用签署资料（目录不存在时绝不自动创建）。
+2. **身份确认与复用询问（绝不静默代签）**：若本机已有保存签名，AI 会主动询问本次是**直接复用本机签名（免扫码）**还是**扫码重新手写**；如有保存常用资料（姓名/邮箱/地址等）也会先确认是否沿用。
+3. **图文双核验精准落位**：AI 结合读图能力与文本坐标，确认甲乙方栏位、首页生效日期、勾选框与末页签字栏，严格避免遮挡标签或越界。
+4. **免扫码直签或终端二维码手写**：选择复用时调用 `signatures apply` 直接注入透明签名并返回工作台微调链接；选择手写时调用 `set-fields --qr` 输出可扫描的终端二维码、手机签字链接和电脑工作台链接。
+5. **增量修改不丢笔迹**：如果你补充说「把地址也加上，签名框往右挪一点」，AI 使用 `--patch` 增量更新，绝不覆盖你已写好的手写签名。
+6. **按需保存签名、无损拉回本地并销毁云端**：新签完成后，AI 会在销毁前询问是否将签名保存到本机（支持 `export --save-slot` 先存再销）；随后将 `{原文件名}-已签署.pdf` / `{原文件名}-已签署.docx` 保存回原目录（自动防覆盖，绝不篡改原合同），并按你的确认物理销毁云端会话。
+
+### 4. 本机签名库与常用资料复用（`~/.quicksign/`）
+
+Skill 的本地签名库与常用签署资料默认独立存储在用户主目录 **`~/.quicksign/`**（可通过 `QUICKSIGN_HOME` 环境变量或 `--vault-dir` 覆盖），与 Skill 代码目录及任意 Git 仓库完全隔离，升级 Skill 不丢失、也绝不会误提交到仓库：
+
+- **`~/.quicksign/signatures/`**：存放透明背景 RGBA PNG 与 `index.json`，支持多签名管理、主签名（槽位 1）与第二签名/缩写（槽位 2）独立默认、SHA-256 自动去重，并支持从活跃会话保存（`signatures save`）或直接导入本地 PNG（`signatures import`）。
+- **`~/.quicksign/profile.json`**：可选保存常用签署字段（`name`、`name_en`、`email`、`phone`、`address`、`address_en`、`company`、`title`），方便 AI 在你确认后自动填写正楷姓名、邮箱与地址。
+- **权限与隐私保障**：目录强制 `0700`、文件强制 `0600`；遵循**双显式同意**（不静默保存、不静默代签）；复用时仅临时上传至当前活跃会话合成导出，随 24 小时 TTL 或立即销毁从服务端彻底清除。
 
 <details>
 <summary>查看 CLI 常用子命令速查（需要 Node.js 20+）</summary>
@@ -131,7 +141,7 @@ AI 会自动按 `SKILL.md` 完成整套闭环：
 ```bash
 CLI="node skill/quick-sign/scripts/quicksign.mjs"
 
-# 1. 上传合同并缓存全部页面预览图
+# 1. 上传合同并缓存全部页面预览图（同时只读返回 ~/.quicksign/ 签名与资料摘要）
 $CLI upload "/abs/path/to/contract.docx" --server https://limaqian.ink
 
 # 2. 全量写入图层并输出终端二维码
@@ -144,7 +154,8 @@ $CLI set-fields <session_id> --token <workspace_token> --patch --delete-ids fld_
 # 4. 查询签署状态与槽位进度
 $CLI status <session_id> --token <workspace_token>
 
-# 5. 无损导出到本地（Word 原件支持 pdf,docx；PDF 原件支持 pdf），加 --destroy 导出后立即销毁云端
+# 5. 无损导出到本地（Word 原件支持 pdf,docx；PDF 原件支持 pdf）
+#    可加 --save-slot 1 --save-name "默认手写签名" 在 --destroy 前先保存签名到本机
 $CLI export <session_id> --token <workspace_token> \
   --format pdf,docx \
   --out-dir "/abs/path/to/dir" \
@@ -153,6 +164,19 @@ $CLI export <session_id> --token <workspace_token> \
 
 # 6. 单独立即物理销毁云端会话
 $CLI destroy <session_id> --token <workspace_token>
+
+# 7. 本机签名库管理（~/.quicksign/signatures/，signatures 支持简写 sig）
+$CLI signatures list
+$CLI signatures save <session_id> --token <workspace_token> --slot 1 --name "默认手写签名" --default
+$CLI signatures import "/abs/path/to/my-sig.png" --name "英文手写签" --slot 1
+$CLI signatures apply <session_id> --token <workspace_token> [--id <sig_id>] [--slot 1]
+$CLI signatures default <sig_id> --slot 1
+$CLI signatures delete <sig_id>
+
+# 8. 本机常用签署资料管理（~/.quicksign/profile.json，传 "" 可清除单项）
+$CLI profile get
+$CLI profile set --name "林清晏" --email "user@example.com" --address "北京市朝阳区"
+$CLI profile clear
 ```
 
 </details>
@@ -234,7 +258,9 @@ cd web && npm run build
 
 合同往往包含敏感商业与个人信息，立马签在架构设计上从第一天就坚持最小留存原则：
 
-- **免登录、零历史签名库**：不要求注册账号，不沉淀用户的个人手写签名档案，每次签署独立会话、用完即走。
+- **免登录、零云端历史留存**：不要求注册账号，服务端绝不沉淀用户的个人手写签名档案，每次签署独立会话、用完即走。若需免重签复用，仅提供以下两种**纯本机、显式同意（Opt-in）**方案：
+  - **网页端本机浏览器缓存**：默认不自动保存；仅在用户主动点击或勾选保存时写入当前浏览器 `localStorage`（最多 5 个，支持单项删除与一键清空），零云端持久化。
+  - **AI Skill 本机签名库（`~/.quicksign/`）**：透明 PNG 与可选 `profile.json` 仅存本机（目录 `0700` / 文件 `0600` 权限，与代码仓库隔离）；遵循不静默保存、不静默代签原则，复用时仅临时上传至当前活跃会话，随 24h TTL 或立即销毁一并从服务端清除。
 - **双 Token 权限严格隔离**：
   - `workspace_token`（`wst_` 前缀，192-bit 随机熵）：仅在电脑端工作台或本机 AI Skill 持有，用于管理图层、导出文件与销毁会话。
   - `sign_token`（`sgt_` 前缀，192-bit 随机熵）：扫码到手机的短链只携带 `sign_token`，仅允许读取签字落点预览与提交手写/艺术签名笔迹，无法导出完整合同或触发销毁。
@@ -256,8 +282,9 @@ limaqian/
 ├── web/                      # React + Vite 前端工作台、手机手写页与艺术签名引擎
 │   └── src/
 │       ├── lib/artSignature.ts       # 6 款书法艺术签名与一笔签贝塞尔连笔引擎
+│       ├── lib/localSignatureStore.ts # 网页端 Opt-in 本机浏览器签名缓存（localStorage，最多 5 个）
 │       ├── styles/artFonts.css       # 离线打包书法字体声明（零外链）
-│       └── components/               # 工作台画布、手机画板、艺术签名生成器
+│       └── components/               # 工作台画布、手机画板、艺术签名生成器与本机签名复用条
 ├── server/                   # FastAPI 后端服务与 PDF/DOCX 无损合成引擎
 │   └── app/
 │       ├── pdf_engine.py             # PyMuPDF 页面渲染、文本坐标提取与矢量导出
