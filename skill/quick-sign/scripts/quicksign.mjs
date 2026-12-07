@@ -6,17 +6,20 @@
  *   upload <file_path> [--cache-dir <dir>] [--qr]
  *   set-fields <session_id> --token <wst> --json <json_or_@file> [--patch] [--delete-ids id1,id2] [--qr] [--mobile-url <url>]
  *   status <session_id> --token <wst>
- *   export <session_id> --token <wst> --format pdf[,docx] --out-dir <dir> [--source-file <path>] [--destroy]
+ *   export <session_id> --token <wst> --format pdf[,docx] --out-dir <dir> [--source-file <path>] [--save-slot 1|2] [--save-name <label>] [--destroy]
  *   destroy <session_id> --token <wst>
+ *   signatures <list|save|import|apply|default|delete> ...  (alias: sig)
+ *   profile <get|set|clear> ...
  *   qr <url> [--ec L|M|Q|H] [--no-invert]
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const CLI_VERSION = "1.0.0";
+const CLI_VERSION = "1.1.0";
 const DEFAULT_SERVER = "http://127.0.0.1:8000";
 
 // ============================================================================
@@ -671,6 +674,8 @@ const BOOLEAN_FLAGS = new Set([
   "qr",
   "destroy",
   "no-invert",
+  "default",
+  "force",
   "help",
   "h",
   "version",
@@ -839,6 +844,516 @@ async function fetchJson(url, options = {}) {
 }
 
 // ============================================================================
+// Local Signature Vault & Signer Profile Helpers (Zero External Dependencies)
+// ============================================================================
+
+const SIG_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_SIGNATURE_BYTES = 10 * 1024 * 1024;
+const MAX_PNG_DIM = 16384;
+
+const PROFILE_FIELDS = [
+  "name",
+  "name_en",
+  "email",
+  "phone",
+  "address",
+  "address_en",
+  "company",
+  "title",
+];
+
+const PROFILE_FLAG_TO_KEY = {
+  name: "name",
+  "name-en": "name_en",
+  email: "email",
+  phone: "phone",
+  address: "address",
+  "address-en": "address_en",
+  company: "company",
+  title: "title",
+};
+
+function utcNowIso() {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function safeChmod(targetPath, mode) {
+  try {
+    fs.chmodSync(targetPath, mode);
+  } catch {
+    // Ignore on filesystems / platforms (e.g. Windows) where POSIX chmod is unsupported
+  }
+}
+
+function ensureSecureDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  safeChmod(dirPath, 0o700);
+}
+
+function atomicWriteFile(targetPath, data) {
+  const dir = path.dirname(targetPath);
+  const rand = crypto.randomBytes(4).toString("hex");
+  const tmpPath = path.join(dir, `${path.basename(targetPath)}.tmp.${process.pid}.${rand}`);
+  try {
+    fs.writeFileSync(tmpPath, data, { mode: 0o600 });
+    safeChmod(tmpPath, 0o600);
+    fs.renameSync(tmpPath, targetPath);
+    safeChmod(targetPath, 0o600);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+/**
+ * Resolve QuickSign local vault directory (`--vault-dir` > `QUICKSIGN_HOME` > `~/.quicksign`).
+ * Does NOT create the directory on disk.
+ * @param {Record<string, string | boolean>} [flags]
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function resolveVaultDir(flags = {}, env = process.env) {
+  if (typeof flags["vault-dir"] === "string" && flags["vault-dir"].trim()) {
+    return path.resolve(flags["vault-dir"].trim());
+  }
+  if (typeof env.QUICKSIGN_HOME === "string" && env.QUICKSIGN_HOME.trim()) {
+    return path.resolve(env.QUICKSIGN_HOME.trim());
+  }
+  return path.join(os.homedir(), ".quicksign");
+}
+
+function getSignaturesDir(vaultDir) {
+  return path.join(vaultDir, "signatures");
+}
+
+function getSignaturesIndexPath(vaultDir) {
+  return path.join(getSignaturesDir(vaultDir), "index.json");
+}
+
+function getProfilePath(vaultDir) {
+  return path.join(vaultDir, "profile.json");
+}
+
+/**
+ * Validate signature ID against strict allowlist `/^[a-zA-Z0-9_-]{1,64}$/`.
+ * @param {unknown} id
+ * @returns {string}
+ */
+export function validateSigId(id) {
+  if (typeof id !== "string" || !SIG_ID_RE.test(id)) {
+    throw new CliError(
+      `Invalid signature id "${String(id ?? "")}". Must match /^[a-zA-Z0-9_-]{1,64}$/.`,
+      "invalid_signature_id"
+    );
+  }
+  return id;
+}
+
+function resolveSafeSigPath(signaturesDir, fileName) {
+  if (
+    typeof fileName !== "string" ||
+    !fileName ||
+    fileName.includes("/") ||
+    fileName.includes("\\") ||
+    fileName.includes("..") ||
+    path.basename(fileName) !== fileName
+  ) {
+    throw new CliError(`Invalid signature filename: ${String(fileName)}`, "invalid_signature_path");
+  }
+  const absDir = path.resolve(signaturesDir);
+  const absFile = path.resolve(absDir, fileName);
+  if (!absFile.startsWith(absDir + path.sep)) {
+    throw new CliError("Signature path escapes vault directory", "invalid_signature_path");
+  }
+  return absFile;
+}
+
+/**
+ * Validate raw PNG buffer (magic bytes, IHDR chunk, dimensions, <=10MB) and compute sha256.
+ * @param {Buffer} buf
+ * @returns {{ width: number, height: number, bytes: number, sha256: string }}
+ */
+export function inspectSignaturePng(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) {
+    throw new CliError("Signature PNG is empty", "invalid_signature_image");
+  }
+  if (buf.length > MAX_SIGNATURE_BYTES) {
+    throw new CliError(
+      `Signature PNG exceeds ${MAX_SIGNATURE_BYTES / (1024 * 1024)} MB limit`,
+      "signature_too_large"
+    );
+  }
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_MAGIC)) {
+    throw new CliError("Invalid signature image: must be a valid PNG file", "invalid_signature_image");
+  }
+  const ihdrLen = buf.readUInt32BE(8);
+  const ihdrType = buf.toString("ascii", 12, 16);
+  if (ihdrType !== "IHDR" || ihdrLen !== 13) {
+    throw new CliError("Invalid PNG header: missing valid IHDR chunk", "invalid_signature_image");
+  }
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  if (width < 1 || height < 1 || width > MAX_PNG_DIM || height > MAX_PNG_DIM) {
+    throw new CliError(
+      `Invalid PNG dimensions: ${width}x${height}`,
+      "invalid_signature_image"
+    );
+  }
+  const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+  return { width, height, bytes: buf.length, sha256 };
+}
+
+function parseSlotArg(raw, defaultSlot = 1) {
+  if (raw === undefined || raw === null) {
+    return defaultSlot;
+  }
+  const str = String(raw).trim();
+  if (str === "1") return 1;
+  if (str === "2") return 2;
+  throw new CliError(`Invalid slot "${str}". Must be 1 or 2.`, "invalid_slot");
+}
+
+function parseKindArg(raw, slot) {
+  if (raw === undefined || raw === null || raw === "") {
+    return slot === 2 ? "initials" : "signature";
+  }
+  const val = String(raw).trim().toLowerCase();
+  if (val === "signature" || val === "initials") {
+    return val;
+  }
+  throw new CliError(`Invalid kind "${val}". Expected "signature" or "initials".`, "invalid_args");
+}
+
+function emptySignaturesIndex() {
+  return {
+    schema_version: 1,
+    defaults: { "1": null, "2": null },
+    signatures: [],
+  };
+}
+
+function readSignaturesIndex(vaultDir) {
+  const indexPath = getSignaturesIndexPath(vaultDir);
+  if (!fs.existsSync(indexPath)) {
+    return emptySignaturesIndex();
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+  } catch (err) {
+    throw new CliError(`Corrupted signature index at ${indexPath}: ${err.message}`, "corrupt_vault");
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new CliError(`Corrupted signature index at ${indexPath}`, "corrupt_vault");
+  }
+  const rawDefaults = parsed.defaults && typeof parsed.defaults === "object" ? parsed.defaults : {};
+  const signatures = Array.isArray(parsed.signatures) ? parsed.signatures : [];
+  return {
+    schema_version: 1,
+    defaults: {
+      "1": typeof rawDefaults["1"] === "string" && rawDefaults["1"] ? rawDefaults["1"] : null,
+      "2": typeof rawDefaults["2"] === "string" && rawDefaults["2"] ? rawDefaults["2"] : null,
+    },
+    signatures,
+  };
+}
+
+function writeSignaturesIndex(vaultDir, index) {
+  ensureSecureDir(vaultDir);
+  const sigDir = getSignaturesDir(vaultDir);
+  ensureSecureDir(sigDir);
+  const normalized = {
+    schema_version: 1,
+    defaults: {
+      "1": index.defaults?.["1"] ?? null,
+      "2": index.defaults?.["2"] ?? null,
+    },
+    signatures: Array.isArray(index.signatures) ? index.signatures : [],
+  };
+  atomicWriteFile(getSignaturesIndexPath(vaultDir), JSON.stringify(normalized, null, 2) + "\n");
+}
+
+function enrichSignatureEntry(entry, signaturesDir, defaults) {
+  const localPngPath = resolveSafeSigPath(signaturesDir, entry.file);
+  const fileExists = fs.existsSync(localPngPath);
+  return {
+    ...entry,
+    is_default_slot_1: defaults["1"] === entry.id,
+    is_default_slot_2: defaults["2"] === entry.id,
+    local_png_path: localPngPath,
+    file_exists: fileExists,
+  };
+}
+
+function generateSigId(name, slot, kind, existingIds) {
+  const asciiSlug = String(name || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 32);
+  let candidate = asciiSlug
+    ? `sig_${asciiSlug}`
+    : `sig_${kind === "initials" ? "init" : `s${slot}`}_${crypto.randomBytes(4).toString("hex")}`;
+  while (existingIds.has(candidate)) {
+    const suffix = crypto.randomBytes(3).toString("hex");
+    candidate = `${candidate.slice(0, 57)}_${suffix}`;
+  }
+  return validateSigId(candidate);
+}
+
+function savePngToVault({
+  vaultDir,
+  pngBuf,
+  slot = 1,
+  name = null,
+  id = null,
+  kind = null,
+  setDefault = false,
+  force = false,
+  source = "session",
+}) {
+  const meta = inspectSignaturePng(pngBuf);
+  const resolvedKind = parseKindArg(kind, slot);
+  const explicitId = typeof id === "string" && id.trim() ? validateSigId(id.trim()) : null;
+
+  const index = readSignaturesIndex(vaultDir);
+  const signaturesDir = getSignaturesDir(vaultDir);
+
+  // Deduplicate by sha256 unless --force is set
+  if (!force) {
+    const existing = index.signatures.find((s) => {
+      if (s.sha256 !== meta.sha256) return false;
+      try {
+        return fs.existsSync(resolveSafeSigPath(signaturesDir, s.file));
+      } catch {
+        return false;
+      }
+    });
+    if (existing) {
+      let updatedIndex = false;
+      const slotKey = String(slot);
+      if (setDefault || !index.defaults[slotKey]) {
+        if (index.defaults[slotKey] !== existing.id) {
+          index.defaults[slotKey] = existing.id;
+          updatedIndex = true;
+        }
+      }
+      if (updatedIndex) {
+        writeSignaturesIndex(vaultDir, index);
+      }
+      return {
+        saved: false,
+        duplicate: true,
+        vault_dir: vaultDir,
+        defaults: index.defaults,
+        signature: enrichSignatureEntry(existing, signaturesDir, index.defaults),
+      };
+    }
+  }
+
+  const existingIds = new Set(index.signatures.map((s) => s.id));
+  const resolvedName =
+    (typeof name === "string" && name.trim()) ||
+    (slot === 2 || resolvedKind === "initials" ? "缩写签名（槽位 2）" : "主签名（槽位 1）");
+
+  let sigId;
+  let replaceIdx = -1;
+  if (explicitId) {
+    sigId = explicitId;
+    replaceIdx = index.signatures.findIndex((s) => s.id === sigId);
+    if (replaceIdx !== -1 && !force) {
+      throw new CliError(
+        `Signature id "${sigId}" already exists (use --force to overwrite)`,
+        "signature_exists"
+      );
+    }
+  } else {
+    sigId = generateSigId(resolvedName, slot, resolvedKind, existingIds);
+  }
+
+  const fileName = `${sigId}.png`;
+  ensureSecureDir(vaultDir);
+  ensureSecureDir(signaturesDir);
+  const targetPngPath = resolveSafeSigPath(signaturesDir, fileName);
+  atomicWriteFile(targetPngPath, pngBuf);
+
+  const nowIso = utcNowIso();
+  const prevEntry = replaceIdx !== -1 ? index.signatures[replaceIdx] : null;
+  const entry = {
+    id: sigId,
+    name: resolvedName,
+    kind: resolvedKind,
+    preferred_slot: slot,
+    file: fileName,
+    width: meta.width,
+    height: meta.height,
+    bytes: meta.bytes,
+    sha256: meta.sha256,
+    source,
+    created_at: nowIso,
+    last_used_at: prevEntry ? prevEntry.last_used_at ?? null : null,
+  };
+
+  if (replaceIdx !== -1) {
+    index.signatures[replaceIdx] = entry;
+  } else {
+    index.signatures.push(entry);
+  }
+
+  const slotKey = String(slot);
+  const currentDefaultId = index.defaults[slotKey];
+  const defaultExists =
+    typeof currentDefaultId === "string" &&
+    index.signatures.some((s) => s.id === currentDefaultId);
+  if (setDefault || !defaultExists) {
+    index.defaults[slotKey] = sigId;
+  }
+
+  writeSignaturesIndex(vaultDir, index);
+  return {
+    saved: true,
+    duplicate: false,
+    vault_dir: vaultDir,
+    defaults: index.defaults,
+    signature: enrichSignatureEntry(entry, signaturesDir, index.defaults),
+  };
+}
+
+async function downloadSlotPng(server, sessionId, token, slot) {
+  const endpoint = `${server}/api/v1/sessions/${encodeURIComponent(sessionId)}/slots/${slot}/image`;
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch (err) {
+    throw new CliError(`Network error downloading slot ${slot} signature: ${err.message}`, "network_error", {
+      endpoint,
+    });
+  }
+  if (!res.ok) {
+    throw await parseErrorResponse(res, endpoint);
+  }
+  return Buffer.from(await res.arrayBuffer());
+}
+
+function summarizeSignatureForUpload(entry, signaturesDir) {
+  if (!entry) return null;
+  try {
+    const p = resolveSafeSigPath(signaturesDir, entry.file);
+    if (!fs.existsSync(p)) return null;
+  } catch {
+    return null;
+  }
+  return {
+    id: entry.id,
+    name: entry.name,
+    kind: entry.kind,
+    preferred_slot: entry.preferred_slot,
+    width: entry.width,
+    height: entry.height,
+    created_at: entry.created_at,
+    last_used_at: entry.last_used_at ?? null,
+  };
+}
+
+function readSavedSignaturesSummary(vaultDir) {
+  const index = readSignaturesIndex(vaultDir);
+  const signaturesDir = getSignaturesDir(vaultDir);
+  const byId = new Map(index.signatures.map((s) => [s.id, s]));
+  return {
+    vault_dir: vaultDir,
+    count: index.signatures.length,
+    defaults: {
+      "1": summarizeSignatureForUpload(byId.get(index.defaults["1"]), signaturesDir),
+      "2": summarizeSignatureForUpload(byId.get(index.defaults["2"]), signaturesDir),
+    },
+  };
+}
+
+function readProfileFile(vaultDir) {
+  const profilePath = getProfilePath(vaultDir);
+  if (!fs.existsSync(profilePath)) {
+    return { exists: false, updated_at: null, profile: null, profile_path: profilePath };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(profilePath, "utf8"));
+  } catch (err) {
+    throw new CliError(`Corrupted profile file at ${profilePath}: ${err.message}`, "corrupt_vault");
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new CliError(`Corrupted profile file at ${profilePath}`, "corrupt_vault");
+  }
+  const sourceObj =
+    parsed.fields && typeof parsed.fields === "object" && !Array.isArray(parsed.fields)
+      ? { ...parsed.fields, ...parsed }
+      : parsed;
+  const fields = {};
+  for (const key of PROFILE_FIELDS) {
+    const val = sourceObj[key];
+    if (typeof val === "string" && val.trim()) {
+      fields[key] = val.trim();
+    }
+  }
+  const hasAny = Object.keys(fields).length > 0;
+  return {
+    exists: true,
+    updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : null,
+    profile: hasAny ? fields : null,
+    profile_path: profilePath,
+  };
+}
+
+function writeProfileFile(vaultDir, fields) {
+  ensureSecureDir(vaultDir);
+  const nowIso = utcNowIso();
+  const payload = {
+    schema_version: 1,
+    updated_at: nowIso,
+  };
+  const cleanFields = {};
+  for (const key of PROFILE_FIELDS) {
+    const val = fields[key];
+    if (typeof val === "string" && val.trim()) {
+      const trimmed = val.trim();
+      payload[key] = trimmed;
+      cleanFields[key] = trimmed;
+    }
+  }
+  const profilePath = getProfilePath(vaultDir);
+  atomicWriteFile(profilePath, JSON.stringify(payload, null, 2) + "\n");
+  return {
+    updated_at: nowIso,
+    profile: Object.keys(cleanFields).length > 0 ? cleanFields : null,
+    profile_path: profilePath,
+  };
+}
+
+function loadJsonArg(rawJsonArg) {
+  let text = rawJsonArg;
+  if (rawJsonArg === "-") {
+    text = fs.readFileSync(0, "utf8");
+  } else if (rawJsonArg.startsWith("@")) {
+    const filePath = path.resolve(rawJsonArg.slice(1));
+    if (!fs.existsSync(filePath)) {
+      throw new CliError(`JSON file not found: ${filePath}`, "file_not_found");
+    }
+    text = fs.readFileSync(filePath, "utf8");
+  }
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new CliError(`Invalid JSON payload: ${err.message}`, "invalid_json");
+  }
+}
+
+// ============================================================================
 // Subcommand Implementations
 // ============================================================================
 
@@ -914,6 +1429,10 @@ async function cmdUpload(positionals, flags, env, io) {
     });
   }
 
+  const vaultDir = resolveVaultDir(flags, env);
+  const savedSignatures = readSavedSignaturesSummary(vaultDir);
+  const savedProfileState = readProfileFile(vaultDir);
+
   const output = {
     session_id: session.session_id,
     file_name: session.file_name,
@@ -928,6 +1447,8 @@ async function cmdUpload(positionals, flags, env, io) {
     mobile_sign_url: session.mobile_sign_url,
     cache_dir: cacheDir,
     pages: pagesOut,
+    saved_signatures: savedSignatures,
+    saved_profile: savedProfileState.profile,
   };
 
   io.stdout(JSON.stringify(output, null, 2));
@@ -1066,6 +1587,7 @@ async function cmdStatus(positionals, flags, env, io) {
     fields_count: fields.length,
     fields,
     expires_at: data.expires_at,
+    sign_token: data.sign_token ?? null,
     workspace_url: data.workspace_url,
     mobile_sign_url: data.mobile_sign_url,
   };
@@ -1078,13 +1600,16 @@ async function cmdExport(positionals, flags, env, io) {
   const sessionId = positionals[0];
   if (!sessionId) {
     throw new CliError(
-      "Usage: quicksign export <session_id> --token <wst> --format pdf[,docx] --out-dir <dir> [--source-file <path>] [--destroy]",
+      "Usage: quicksign export <session_id> --token <wst> --format pdf[,docx] --out-dir <dir> [--source-file <path>] [--save-slot 1|2] [--save-name <label>] [--destroy]",
       "invalid_args"
     );
   }
   const token = requireToken(flags, env);
   const server = getServerBase(flags, env);
   const sourceFile = typeof flags["source-file"] === "string" ? flags["source-file"].trim() : "";
+  const hasSaveSlot = Object.prototype.hasOwnProperty.call(flags, "save-slot");
+  const saveSlot = hasSaveSlot ? parseSlotArg(flags["save-slot"]) : null;
+  const saveName = typeof flags["save-name"] === "string" ? flags["save-name"].trim() : null;
 
   const rawFormats = typeof flags.format === "string" ? flags.format : "pdf";
   const formats = Array.from(
@@ -1164,6 +1689,24 @@ async function cmdExport(positionals, flags, env, io) {
     });
   }
 
+  // Save signature strictly BEFORE destroying cloud session
+  let savedSignature = null;
+  if (saveSlot !== null) {
+    const vaultDir = resolveVaultDir(flags, env);
+    const pngBuf = await downloadSlotPng(server, sessionId, token, saveSlot);
+    savedSignature = savePngToVault({
+      vaultDir,
+      pngBuf,
+      slot: saveSlot,
+      name: saveName,
+      id: typeof flags.id === "string" ? flags.id : null,
+      kind: typeof flags.kind === "string" ? flags.kind : null,
+      setDefault: Boolean(flags.default),
+      force: Boolean(flags.force),
+      source: "session",
+    });
+  }
+
   let destroyed = false;
   if (flags.destroy) {
     await fetchJson(`${server}/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
@@ -1176,6 +1719,7 @@ async function cmdExport(positionals, flags, env, io) {
   const output = {
     session_id: sessionId,
     exported,
+    ...(savedSignature ? { saved_signature: savedSignature } : {}),
     destroyed,
   };
   io.stdout(JSON.stringify(output, null, 2));
@@ -1206,6 +1750,385 @@ async function cmdDestroy(positionals, flags, env, io) {
   return output;
 }
 
+async function cmdSignatures(positionals, flags, env, io) {
+  const action = positionals[0];
+  const rest = positionals.slice(1);
+  const vaultDir = resolveVaultDir(flags, env);
+  const signaturesDir = getSignaturesDir(vaultDir);
+
+  if (!action) {
+    throw new CliError(
+      "Usage: quicksign signatures <list|save|import|apply|default|delete> [args]",
+      "invalid_args"
+    );
+  }
+
+  switch (action) {
+    case "list": {
+      const index = readSignaturesIndex(vaultDir);
+      const enriched = index.signatures.map((entry) =>
+        enrichSignatureEntry(entry, signaturesDir, index.defaults)
+      );
+      const output = {
+        vault_dir: vaultDir,
+        count: enriched.length,
+        defaults: index.defaults,
+        signatures: enriched,
+      };
+      io.stdout(JSON.stringify(output, null, 2));
+      return output;
+    }
+
+    case "save": {
+      const sessionId = rest[0];
+      if (!sessionId) {
+        throw new CliError(
+          "Usage: quicksign signatures save <session_id> --token <wst> [--slot 1|2] [--name <label>] [--id <slug>] [--kind signature|initials] [--default] [--force]",
+          "invalid_args"
+        );
+      }
+      const token = requireToken(flags, env);
+      const server = getServerBase(flags, env);
+      const slot = parseSlotArg(flags.slot, 1);
+      const kind = parseKindArg(flags.kind, slot);
+      if (typeof flags.id === "string" && flags.id.trim()) {
+        validateSigId(flags.id.trim());
+      }
+      const pngBuf = await downloadSlotPng(server, sessionId, token, slot);
+      const result = savePngToVault({
+        vaultDir,
+        pngBuf,
+        slot,
+        name: typeof flags.name === "string" ? flags.name : null,
+        id: typeof flags.id === "string" ? flags.id : null,
+        kind,
+        setDefault: Boolean(flags.default),
+        force: Boolean(flags.force),
+        source: "session",
+      });
+      io.stdout(JSON.stringify(result, null, 2));
+      return result;
+    }
+
+    case "import": {
+      const pngPath = rest[0];
+      if (!pngPath) {
+        throw new CliError(
+          "Usage: quicksign signatures import <png_path> [--name <label>] [--id <slug>] [--slot 1|2] [--kind signature|initials] [--default] [--force]",
+          "invalid_args"
+        );
+      }
+      const absPng = path.resolve(pngPath);
+      if (!fs.existsSync(absPng)) {
+        throw new CliError(`File not found: ${absPng}`, "file_not_found");
+      }
+      if (!fs.statSync(absPng).isFile()) {
+        throw new CliError(`Not a regular file: ${absPng}`, "invalid_file");
+      }
+      const slot = parseSlotArg(flags.slot, 1);
+      const kind = parseKindArg(flags.kind, slot);
+      if (typeof flags.id === "string" && flags.id.trim()) {
+        validateSigId(flags.id.trim());
+      }
+      const defaultName = path.parse(absPng).name || "导入签名";
+      const pngBuf = fs.readFileSync(absPng);
+      const result = savePngToVault({
+        vaultDir,
+        pngBuf,
+        slot,
+        name: typeof flags.name === "string" && flags.name.trim() ? flags.name : defaultName,
+        id: typeof flags.id === "string" ? flags.id : null,
+        kind,
+        setDefault: Boolean(flags.default),
+        force: Boolean(flags.force),
+        source: "import",
+      });
+      io.stdout(JSON.stringify(result, null, 2));
+      return result;
+    }
+
+    case "apply": {
+      const sessionId = rest[0];
+      if (!sessionId) {
+        throw new CliError(
+          "Usage: quicksign signatures apply <session_id> --token <wst> [--sign-token <sgt>] [--id <sig_id>] [--slot 1|2]",
+          "invalid_args"
+        );
+      }
+      const index = readSignaturesIndex(vaultDir);
+      const hasExplicitSlot = Object.prototype.hasOwnProperty.call(flags, "slot");
+      const explicitSigId = typeof flags.id === "string" && flags.id.trim() ? validateSigId(flags.id.trim()) : null;
+
+      let entry;
+      let targetSlot;
+      if (explicitSigId) {
+        entry = index.signatures.find((s) => s.id === explicitSigId);
+        if (!entry) {
+          throw new CliError(`Signature not found: ${explicitSigId}`, "signature_not_found");
+        }
+        targetSlot = hasExplicitSlot
+          ? parseSlotArg(flags.slot)
+          : entry.preferred_slot === 2
+            ? 2
+            : 1;
+      } else {
+        targetSlot = parseSlotArg(flags.slot, 1);
+        const defaultId = index.defaults[String(targetSlot)];
+        if (!defaultId) {
+          throw new CliError(
+            `No default signature configured for slot ${targetSlot}`,
+            "signature_not_found"
+          );
+        }
+        entry = index.signatures.find((s) => s.id === defaultId);
+        if (!entry) {
+          throw new CliError(
+            `Default signature "${defaultId}" for slot ${targetSlot} was not found in index`,
+            "signature_not_found"
+          );
+        }
+      }
+
+      const pngPath = resolveSafeSigPath(signaturesDir, entry.file);
+      if (!fs.existsSync(pngPath)) {
+        throw new CliError(`Signature PNG file missing: ${pngPath}`, "file_not_found");
+      }
+      const pngBuf = fs.readFileSync(pngPath);
+      inspectSignaturePng(pngBuf);
+
+      const server = getServerBase(flags, env);
+      let signToken =
+        (typeof flags["sign-token"] === "string" && flags["sign-token"].trim()) ||
+        (env.QUICKSIGN_SIGN_TOKEN && env.QUICKSIGN_SIGN_TOKEN.trim()) ||
+        "";
+      if (!signToken) {
+        const token = requireToken(flags, env);
+        const sessionData = await fetchJson(
+          `${server}/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        signToken = typeof sessionData.sign_token === "string" ? sessionData.sign_token.trim() : "";
+        if (!signToken) {
+          throw new CliError(
+            "Server did not return sign_token for session; pass --sign-token <sgt> explicitly",
+            "missing_sign_token"
+          );
+        }
+      }
+
+      const form = new FormData();
+      form.append("file", new Blob([pngBuf], { type: "image/png" }), `${entry.id}.png`);
+      const uploadUrl = `${server}/api/v1/sign/${encodeURIComponent(signToken)}/slots/${targetSlot}`;
+      const uploadRes = await fetchJson(uploadUrl, {
+        method: "POST",
+        body: form,
+      });
+
+      const nowIso = utcNowIso();
+      entry.last_used_at = nowIso;
+      writeSignaturesIndex(vaultDir, index);
+
+      const output = {
+        ok: true,
+        session_id: sessionId,
+        slot: targetSlot,
+        signature_id: entry.id,
+        signature_name: entry.name,
+        width: uploadRes.width ?? entry.width,
+        height: uploadRes.height ?? entry.height,
+        updated_at: uploadRes.updated_at ?? nowIso,
+        signing_status: uploadRes.signing_status ?? "signed",
+      };
+      io.stdout(JSON.stringify(output, null, 2));
+      return output;
+    }
+
+    case "default":
+    case "set-default": {
+      const sigId = rest[0];
+      if (!sigId) {
+        throw new CliError("Usage: quicksign signatures default <sig_id> [--slot 1|2]", "invalid_args");
+      }
+      validateSigId(sigId);
+      const index = readSignaturesIndex(vaultDir);
+      const entry = index.signatures.find((s) => s.id === sigId);
+      if (!entry) {
+        throw new CliError(`Signature not found: ${sigId}`, "signature_not_found");
+      }
+      const hasExplicitSlot = Object.prototype.hasOwnProperty.call(flags, "slot");
+      const slot = hasExplicitSlot
+        ? parseSlotArg(flags.slot)
+        : entry.preferred_slot === 2
+          ? 2
+          : 1;
+      index.defaults[String(slot)] = entry.id;
+      writeSignaturesIndex(vaultDir, index);
+      const output = {
+        ok: true,
+        slot,
+        signature_id: entry.id,
+        signature_name: entry.name,
+        defaults: index.defaults,
+      };
+      io.stdout(JSON.stringify(output, null, 2));
+      return output;
+    }
+
+    case "delete": {
+      const sigId = rest[0];
+      if (!sigId) {
+        throw new CliError("Usage: quicksign signatures delete <sig_id>", "invalid_args");
+      }
+      validateSigId(sigId);
+      const index = readSignaturesIndex(vaultDir);
+      const idx = index.signatures.findIndex((s) => s.id === sigId);
+      if (idx === -1) {
+        throw new CliError(`Signature not found: ${sigId}`, "signature_not_found");
+      }
+      const [removed] = index.signatures.splice(idx, 1);
+      const pngPath = resolveSafeSigPath(signaturesDir, removed.file);
+      if (fs.existsSync(pngPath)) {
+        fs.unlinkSync(pngPath);
+      }
+      for (const slotKey of ["1", "2"]) {
+        if (index.defaults[slotKey] === sigId) {
+          index.defaults[slotKey] = null;
+        }
+      }
+      writeSignaturesIndex(vaultDir, index);
+      const output = {
+        deleted: true,
+        signature_id: sigId,
+        defaults: index.defaults,
+        remaining_count: index.signatures.length,
+      };
+      io.stdout(JSON.stringify(output, null, 2));
+      return output;
+    }
+
+    default:
+      throw new CliError(
+        `Unknown signatures action: ${action}. Expected list, save, import, apply, default, or delete.`,
+        "invalid_args"
+      );
+  }
+}
+
+function cmdProfile(positionals, flags, env, io) {
+  const action = positionals[0];
+  const vaultDir = resolveVaultDir(flags, env);
+
+  if (!action) {
+    throw new CliError("Usage: quicksign profile <get|set|clear> [options]", "invalid_args");
+  }
+
+  switch (action) {
+    case "get": {
+      const state = readProfileFile(vaultDir);
+      const output = {
+        vault_dir: vaultDir,
+        profile_path: state.profile_path,
+        exists: state.exists,
+        updated_at: state.updated_at,
+        profile: state.profile,
+      };
+      io.stdout(JSON.stringify(output, null, 2));
+      return output;
+    }
+
+    case "set": {
+      const updates = {};
+      let hasUpdates = false;
+
+      if (typeof flags.json === "string") {
+        const parsed = loadJsonArg(flags.json);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new CliError("Profile --json payload must be a JSON object", "invalid_json");
+        }
+        for (const [k, v] of Object.entries(parsed)) {
+          const mappedKey = PROFILE_FLAG_TO_KEY[k] || k;
+          if (!PROFILE_FIELDS.includes(mappedKey)) {
+            throw new CliError(
+              `Unknown profile field "${k}". Allowed fields: ${PROFILE_FIELDS.join(", ")}`,
+              "invalid_args"
+            );
+          }
+          if (v !== null && typeof v !== "string") {
+            throw new CliError(
+              `Profile field "${mappedKey}" must be a string or null`,
+              "invalid_args"
+            );
+          }
+          updates[mappedKey] = v === null ? "" : v;
+          hasUpdates = true;
+        }
+      }
+
+      for (const [flagName, key] of Object.entries(PROFILE_FLAG_TO_KEY)) {
+        if (Object.prototype.hasOwnProperty.call(flags, flagName)) {
+          const val = flags[flagName];
+          if (typeof val !== "string") {
+            throw new CliError(`Option --${flagName} requires a string value`, "invalid_args");
+          }
+          updates[key] = val;
+          hasUpdates = true;
+        }
+      }
+
+      if (!hasUpdates) {
+        throw new CliError(
+          "Usage: quicksign profile set [--name ...] [--name-en ...] [--email ...] [--phone ...] [--address ...] [--address-en ...] [--company ...] [--title ...] [--json <json|@file>]",
+          "invalid_args"
+        );
+      }
+
+      const currentState = readProfileFile(vaultDir);
+      const merged = { ...(currentState.profile || {}) };
+      for (const [key, val] of Object.entries(updates)) {
+        const trimmed = val.trim();
+        if (trimmed === "") {
+          delete merged[key];
+        } else {
+          merged[key] = trimmed;
+        }
+      }
+
+      const written = writeProfileFile(vaultDir, merged);
+      const output = {
+        ok: true,
+        vault_dir: vaultDir,
+        profile_path: written.profile_path,
+        updated_at: written.updated_at,
+        profile: written.profile,
+      };
+      io.stdout(JSON.stringify(output, null, 2));
+      return output;
+    }
+
+    case "clear": {
+      const profilePath = getProfilePath(vaultDir);
+      const existed = fs.existsSync(profilePath);
+      if (existed) {
+        fs.unlinkSync(profilePath);
+      }
+      const output = {
+        cleared: true,
+        existed,
+        vault_dir: vaultDir,
+        profile_path: profilePath,
+      };
+      io.stdout(JSON.stringify(output, null, 2));
+      return output;
+    }
+
+    default:
+      throw new CliError(
+        `Unknown profile action: ${action}. Expected get, set, or clear.`,
+        "invalid_args"
+      );
+  }
+}
+
 function cmdQr(positionals, flags, io) {
   const url = positionals[0];
   if (!url) {
@@ -1221,27 +2144,51 @@ function printHelp(io) {
   io.stdout(`QuickSign CLI v${CLI_VERSION}
 
 Usage:
-  quicksign [--server <url>] <command> [options]
+  quicksign [--server <url>] [--vault-dir <dir>] <command> [options]
 
 Environment:
   QUICKSIGN_API_URL          Default server URL (default: ${DEFAULT_SERVER})
   QUICKSIGN_WORKSPACE_TOKEN  Optional default workspace token
+  QUICKSIGN_SIGN_TOKEN       Optional default sign token
+  QUICKSIGN_HOME             Local vault directory (default: ~/.quicksign)
 
 Commands:
   upload <file_path> [--cache-dir <dir>] [--qr]
-      Upload PDF/DOCX/DOC contract, cache all page images locally, output JSON + text_blocks.
+      Upload PDF/DOCX/DOC contract, cache all page images locally, output JSON + text_blocks + local vault summary.
 
   set-fields <session_id> --token <wst> --json <json_or_@file> [--patch] [--delete-ids id1,id2] [--qr] [--mobile-url <url>]
       Replace (PUT) or incrementally update (PATCH) overlay fields without erasing uploaded signatures.
 
   status <session_id> --token <wst>
-      Check signing_status, signature slots, and field summary.
+      Check signing_status, signature slots, sign_token, and field summary.
 
-  export <session_id> --token <wst> --format pdf[,docx] --out-dir <dir> [--source-file <path>] [--destroy]
-      Export signed PDF/DOCX without overwriting original; optionally destroy cloud session.
+  export <session_id> --token <wst> --format pdf[,docx] --out-dir <dir> [--source-file <path>] [--save-slot 1|2] [--save-name <label>] [--destroy]
+      Export signed PDF/DOCX without overwriting original; optionally save signature before destroying cloud session.
 
   destroy <session_id> --token <wst>
       Immediately and permanently destroy the cloud session and all files.
+
+  signatures <action> ...  (alias: sig)
+      list
+          List locally saved signatures in ~/.quicksign/signatures (read-only).
+      save <session_id> --token <wst> [--slot 1|2] [--name <label>] [--id <slug>] [--kind signature|initials] [--default] [--force]
+          Download a signed slot PNG from an active session and save it locally.
+      import <png_path> [--name <label>] [--id <slug>] [--slot 1|2] [--kind signature|initials] [--default] [--force]
+          Import a local transparent PNG signature into the vault.
+      apply <session_id> --token <wst> [--sign-token <sgt>] [--id <sig_id>] [--slot 1|2]
+          Upload a saved local signature directly to a session slot without scanning a QR code.
+      default <sig_id> [--slot 1|2]
+          Set the default signature for slot 1 or slot 2.
+      delete <sig_id>
+          Delete a saved signature PNG and remove it from the vault index.
+
+  profile <get|set|clear> [options]
+      get
+          Read locally saved signer profile fields (read-only).
+      set [--name ...] [--name-en ...] [--email ...] [--phone ...] [--address ...] [--address-en ...] [--company ...] [--title ...] [--json <json|@file>]
+          Update local signer profile fields (pass "" to clear a field).
+      clear
+          Delete local signer profile file.
 
   qr <url> [--ec L|M|Q|H] [--no-invert]
       Render a scannable Unicode half-block terminal QR code for any URL.`);
@@ -1278,6 +2225,13 @@ export async function runCli(
         return 0;
       case "destroy":
         await cmdDestroy(positionals, flags, env, io);
+        return 0;
+      case "signatures":
+      case "sig":
+        await cmdSignatures(positionals, flags, env, io);
+        return 0;
+      case "profile":
+        cmdProfile(positionals, flags, env, io);
         return 0;
       case "qr":
         cmdQr(positionals, flags, io);

@@ -3,17 +3,86 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { after, before, describe, it } from "node:test";
 
 import {
   CliError,
   decodeContentDispositionFilename,
   encodeQR,
+  inspectSignaturePng,
   parseArgs,
   renderQRText,
   resolveUniqueOutputPath,
+  resolveVaultDir,
   runCli,
+  validateSigId,
 } from "../scripts/quicksign.mjs";
+
+// ============================================================================
+// Helper: Spec-valid RGBA PNG generator (for signature vault tests)
+// ============================================================================
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function makeTestPng(width = 320, height = 120, fillByte = 0x11) {
+  const magic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  // Build minimal valid RGBA scanlines (filter byte 0 + RGBA pixels)
+  const stride = 1 + width * 4;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    raw[y * stride] = 0;
+    // Draw a few opaque dark pixels so image is non-empty
+    raw[y * stride + 1] = fillByte;
+    raw[y * stride + 2] = fillByte;
+    raw[y * stride + 3] = fillByte;
+    raw[y * stride + 4] = 255;
+  }
+  const idat = zlib.deflateSync(raw);
+  return Buffer.concat([
+    magic,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function extractMultipartPng(rawBody) {
+  const magic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const iend = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+  const start = rawBody.indexOf(magic);
+  if (start === -1) return null;
+  const end = rawBody.indexOf(iend, start);
+  if (end === -1) return null;
+  return rawBody.subarray(start, end + iend.length);
+}
 
 // ============================================================================
 // Helper: Independent QR bit reader (unmasks matrix & extracts data stream)
@@ -365,8 +434,9 @@ describe("QuickSign CLI end-to-end against mock HTTP server", () => {
   function runCaptured(argv, env = {}) {
     const out = [];
     const err = [];
+    const defaultVault = path.join(tmpRoot, "default-vault-unused");
     return runCli(argv, {
-      env: { ...process.env, ...env },
+      env: { ...process.env, QUICKSIGN_HOME: defaultVault, ...env },
       stdout: (s) => out.push(String(s)),
       stderr: (s) => err.push(String(s)),
     }).then((code) => ({
@@ -378,6 +448,7 @@ describe("QuickSign CLI end-to-end against mock HTTP server", () => {
 
   before(async () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qs-cli-e2e-"));
+    const defaultSlot1Png = makeTestPng(400, 150, 0x22);
 
     server = http.createServer(async (req, res) => {
       const urlObj = new URL(req.url, "http://127.0.0.1");
@@ -390,7 +461,9 @@ describe("QuickSign CLI end-to-end against mock HTTP server", () => {
         method: req.method,
         path: pathname,
         auth: req.headers.authorization || "",
+        contentType: req.headers["content-type"] || "",
         bodyText: rawBody.toString("utf8"),
+        rawBody,
       });
 
       const sendJson = (status, obj) => {
@@ -408,16 +481,33 @@ describe("QuickSign CLI end-to-end against mock HTTP server", () => {
           });
         }
         const isPdf = bodyStr.includes(".pdf");
-        const sid = isPdf ? "ses_pdf_001" : "ses_docx_001";
-        const wst = isPdf ? "wst_pdf_secret" : "wst_docx_secret";
-        const sgt = isPdf ? "sgt_pdf_sign" : "sgt_docx_sign";
-        const fileName = isPdf ? "nda.pdf" : "保密协议-NDA.docx";
+        const isFreshUnsigned = bodyStr.includes("unsigned");
+        const sid = isFreshUnsigned
+          ? "ses_unsigned_001"
+          : isPdf
+            ? "ses_pdf_001"
+            : "ses_docx_001";
+        const wst = isFreshUnsigned
+          ? "wst_unsigned_secret"
+          : isPdf
+            ? "wst_pdf_secret"
+            : "wst_docx_secret";
+        const sgt = isFreshUnsigned
+          ? "sgt_unsigned_sign"
+          : isPdf
+            ? "sgt_pdf_sign"
+            : "sgt_docx_sign";
+        const fileName = isFreshUnsigned
+          ? "unsigned-contract.pdf"
+          : isPdf
+            ? "nda.pdf"
+            : "保密协议-NDA.docx";
 
         const sess = {
           session_id: sid,
           file_name: fileName,
-          source_format: isPdf ? "pdf" : "docx",
-          exportable_formats: isPdf ? ["pdf"] : ["pdf", "docx"],
+          source_format: isPdf || isFreshUnsigned ? "pdf" : "docx",
+          exportable_formats: isPdf || isFreshUnsigned ? ["pdf"] : ["pdf", "docx"],
           page_count: 2,
           created_at: "2026-12-07T12:00:00Z",
           expires_at: "2026-12-08T12:00:00Z",
@@ -425,11 +515,17 @@ describe("QuickSign CLI end-to-end against mock HTTP server", () => {
           sign_token: sgt,
           workspace_url: `${baseUrl}/w/${wst}`,
           mobile_sign_url: `${baseUrl}/s/${sgt}`,
-          signing_status: "signed",
-          slots: {
-            "1": { signed: true, updated_at: "2026-12-07T12:15:00Z", width: 400, height: 150 },
-            "2": { signed: false, updated_at: null, width: null, height: null },
-          },
+          signing_status: isFreshUnsigned ? "idle" : "signed",
+          slots: isFreshUnsigned
+            ? {
+                "1": { signed: false, updated_at: null, width: null, height: null },
+                "2": { signed: false, updated_at: null, width: null, height: null },
+              }
+            : {
+                "1": { signed: true, updated_at: "2026-12-07T12:15:00Z", width: 400, height: 150 },
+                "2": { signed: false, updated_at: null, width: null, height: null },
+              },
+          slotImages: isFreshUnsigned ? {} : { 1: defaultSlot1Png },
           fields: [],
           destroyed: false,
         };
@@ -446,6 +542,49 @@ describe("QuickSign CLI end-to-end against mock HTTP server", () => {
           sign_token: sess.sign_token,
           workspace_url: sess.workspace_url,
           mobile_sign_url: sess.mobile_sign_url,
+        });
+      }
+
+      // Mobile slot upload endpoint: POST /api/v1/sign/:sgt/slots/:slot
+      const signSlotMatch = pathname.match(/^\/api\/v1\/sign\/([^/]+)\/slots\/(\d+)$/);
+      if (req.method === "POST" && signSlotMatch) {
+        const sgt = decodeURIComponent(signSlotMatch[1]);
+        const slotNum = Number(signSlotMatch[2]);
+        const sess = Array.from(state.sessions.values()).find((s) => s.sign_token === sgt);
+        if (!sess || sess.destroyed) {
+          return sendJson(410, {
+            error: "session_expired_or_destroyed",
+            message: "本次签署链接已销毁或已过期",
+          });
+        }
+        if (slotNum !== 1 && slotNum !== 2) {
+          return sendJson(400, { error: "invalid_slot", message: "签名槽位仅支持 1 或 2" });
+        }
+        const ct = (req.headers["content-type"] || "").toLowerCase();
+        if (!ct.includes("multipart/form-data")) {
+          return sendJson(400, { error: "invalid_request", message: "Expected multipart/form-data" });
+        }
+        const pngBytes = extractMultipartPng(rawBody);
+        if (!pngBytes) {
+          return sendJson(400, { error: "invalid_signature_image", message: "Missing valid PNG in multipart" });
+        }
+        const info = inspectSignaturePng(pngBytes);
+        sess.slotImages[slotNum] = Buffer.from(pngBytes);
+        const nowIso = "2026-12-08T01:00:00Z";
+        sess.slots[String(slotNum)] = {
+          signed: true,
+          updated_at: nowIso,
+          width: info.width,
+          height: info.height,
+        };
+        sess.signing_status = "signed";
+        return sendJson(200, {
+          ok: true,
+          slot: slotNum,
+          width: info.width,
+          height: info.height,
+          updated_at: nowIso,
+          signing_status: "signed",
         });
       }
 
@@ -479,12 +618,31 @@ describe("QuickSign CLI end-to-end against mock HTTP server", () => {
             exportable_formats: sess.exportable_formats,
             page_count: sess.page_count,
             expires_at: sess.expires_at,
+            workspace_token: sess.workspace_token,
+            sign_token: sess.sign_token,
             workspace_url: sess.workspace_url,
             mobile_sign_url: sess.mobile_sign_url,
             signing_status: sess.signing_status,
             slots: sess.slots,
             fields: sess.fields,
           });
+        }
+
+        const slotImgMatch = sub.match(/^\/slots\/(\d+)\/image$/);
+        if (req.method === "GET" && slotImgMatch) {
+          const slotNum = Number(slotImgMatch[1]);
+          if (slotNum !== 1 && slotNum !== 2) {
+            return sendJson(400, { error: "invalid_slot", message: "签名槽位仅支持 1 或 2" });
+          }
+          const img = sess.slotImages[slotNum];
+          if (!img) {
+            return sendJson(404, {
+              error: "slot_not_signed",
+              message: `签名槽位 ${slotNum} 尚未完成手写`,
+            });
+          }
+          res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
+          return res.end(img);
         }
 
         if (req.method === "GET" && sub === "/pages") {
@@ -802,5 +960,544 @@ describe("QuickSign CLI end-to-end against mock HTTP server", () => {
     const helpRes = await runCaptured(["--help"]);
     assert.equal(helpRes.code, 0);
     assert.match(helpRes.stdout, /QuickSign CLI/);
+    assert.match(helpRes.stdout, /signatures/);
+    assert.match(helpRes.stdout, /profile/);
+  });
+
+  it("read-only commands (signatures list, profile get, profile clear, upload) never create absent vault dir", async () => {
+    const absentVault = path.join(tmpRoot, "vault-never-created");
+    assert.equal(fs.existsSync(absentVault), false);
+
+    const listRes = await runCaptured(["signatures", "list"], { QUICKSIGN_HOME: absentVault });
+    assert.equal(listRes.code, 0, listRes.stderr);
+    const listData = JSON.parse(listRes.stdout);
+    assert.equal(listData.vault_dir, absentVault);
+    assert.equal(listData.count, 0);
+    assert.deepEqual(listData.defaults, { "1": null, "2": null });
+    assert.deepEqual(listData.signatures, []);
+    assert.equal(fs.existsSync(absentVault), false);
+
+    // Alias `sig list` also read-only
+    const aliasRes = await runCaptured(["sig", "list"], { QUICKSIGN_HOME: absentVault });
+    assert.equal(aliasRes.code, 0, aliasRes.stderr);
+    assert.equal(JSON.parse(aliasRes.stdout).count, 0);
+    assert.equal(fs.existsSync(absentVault), false);
+
+    const profRes = await runCaptured(["profile", "get"], { QUICKSIGN_HOME: absentVault });
+    assert.equal(profRes.code, 0, profRes.stderr);
+    const profData = JSON.parse(profRes.stdout);
+    assert.equal(profData.exists, false);
+    assert.equal(profData.profile, null);
+    assert.equal(fs.existsSync(absentVault), false);
+
+    const clrRes = await runCaptured(["profile", "clear"], { QUICKSIGN_HOME: absentVault });
+    assert.equal(clrRes.code, 0, clrRes.stderr);
+    assert.equal(JSON.parse(clrRes.stdout).existed, false);
+    assert.equal(fs.existsSync(absentVault), false);
+
+    // upload reports empty vault without creating vault dir
+    const okPdf = path.join(tmpRoot, "ro-check.pdf");
+    fs.writeFileSync(okPdf, "FAKE_PDF");
+    const upRes = await runCaptured(
+      ["--server", baseUrl, "upload", okPdf, "--cache-dir", path.join(tmpRoot, "cache-ro")],
+      { QUICKSIGN_HOME: absentVault }
+    );
+    assert.equal(upRes.code, 0, upRes.stderr);
+    const upData = JSON.parse(upRes.stdout);
+    assert.deepEqual(upData.saved_signatures, {
+      vault_dir: absentVault,
+      count: 0,
+      defaults: { "1": null, "2": null },
+    });
+    assert.equal(upData.saved_profile, null);
+    assert.equal(fs.existsSync(absentVault), false);
+
+    // status includes sign_token
+    const stRes = await runCaptured([
+      "--server",
+      baseUrl,
+      "status",
+      upData.session_id,
+      "--token",
+      upData.workspace_token,
+    ]);
+    assert.equal(stRes.code, 0, stRes.stderr);
+    assert.equal(JSON.parse(stRes.stdout).sign_token, upData.sign_token);
+  });
+
+  it("supports full signature vault lifecycle: save, dedup, import, list, default, apply (auto & explicit sign-token), delete, permissions", async () => {
+    const vaultDir = path.join(tmpRoot, "vault-lifecycle");
+    const env = { QUICKSIGN_HOME: vaultDir, QUICKSIGN_API_URL: baseUrl };
+
+    // 1. Upload signed session & save slot 1 signature
+    const srcPdf = path.join(tmpRoot, "signed-demo.pdf");
+    fs.writeFileSync(srcPdf, "FAKE_PDF");
+    const up1 = JSON.parse(
+      (await runCaptured(["upload", srcPdf, "--cache-dir", path.join(tmpRoot, "cache-v1")], env)).stdout
+    );
+
+    const save1Res = await runCaptured(
+      [
+        "signatures",
+        "save",
+        up1.session_id,
+        "--token",
+        up1.workspace_token,
+        "--slot",
+        "1",
+        "--name",
+        "中文常用签",
+        "--id",
+        "sig_cn_main",
+      ],
+      env
+    );
+    assert.equal(save1Res.code, 0, save1Res.stderr);
+    const save1 = JSON.parse(save1Res.stdout);
+    assert.equal(save1.saved, true);
+    assert.equal(save1.duplicate, false);
+    assert.equal(save1.signature.id, "sig_cn_main");
+    assert.equal(save1.signature.name, "中文常用签");
+    assert.equal(save1.signature.width, 400);
+    assert.equal(save1.signature.height, 150);
+    assert.equal(save1.signature.source, "session");
+    assert.equal(save1.defaults["1"], "sig_cn_main");
+    assert.equal(save1.defaults["2"], null);
+    assert.equal(fs.existsSync(save1.signature.local_png_path), true);
+
+    // Verify POSIX permissions (0700 dirs, 0600 files) & no leftover .tmp files
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(vaultDir).mode & 0o777, 0o700);
+      const sigsDir = path.join(vaultDir, "signatures");
+      assert.equal(fs.statSync(sigsDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(sigsDir, "index.json")).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(save1.signature.local_png_path).mode & 0o777, 0o600);
+      const leftovers = fs.readdirSync(sigsDir).filter((n) => n.includes(".tmp."));
+      assert.deepEqual(leftovers, []);
+    }
+
+    // 2. Deduplication: saving same slot 1 again without --force returns duplicate: true
+    const dupRes = await runCaptured(
+      ["signatures", "save", up1.session_id, "--token", up1.workspace_token, "--slot", "1"],
+      env
+    );
+    assert.equal(dupRes.code, 0, dupRes.stderr);
+    const dupData = JSON.parse(dupRes.stdout);
+    assert.equal(dupData.saved, false);
+    assert.equal(dupData.duplicate, true);
+    assert.equal(dupData.signature.id, "sig_cn_main");
+
+    // Saving same PNG WITH --force and new id creates a distinct copy
+    const forcedRes = await runCaptured(
+      [
+        "signatures",
+        "save",
+        up1.session_id,
+        "--token",
+        up1.workspace_token,
+        "--slot",
+        "1",
+        "--id",
+        "sig_cn_copy",
+        "--name",
+        "中文副本",
+        "--force",
+      ],
+      env
+    );
+    assert.equal(forcedRes.code, 0, forcedRes.stderr);
+    const forcedData = JSON.parse(forcedRes.stdout);
+    assert.equal(forcedData.saved, true);
+    assert.equal(forcedData.duplicate, false);
+    assert.equal(forcedData.defaults["1"], "sig_cn_main"); // existing default preserved when --default omitted
+
+    // Saving unsigned slot 2 returns 404 slot_not_signed
+    const unsignedSlotRes = await runCaptured(
+      ["signatures", "save", up1.session_id, "--token", up1.workspace_token, "--slot", "2"],
+      env
+    );
+    assert.equal(unsignedSlotRes.code, 1);
+    assert.equal(JSON.parse(unsignedSlotRes.stderr).error, "slot_not_signed");
+
+    // 3. Import local PNG for slot 2 (initials) and a second main PNG
+    const initialsPngPath = path.join(tmpRoot, "bz-initials.png");
+    const initialsPngBytes = makeTestPng(180, 110, 0x55);
+    fs.writeFileSync(initialsPngPath, initialsPngBytes);
+
+    const impInitRes = await runCaptured(
+      [
+        "signatures",
+        "import",
+        initialsPngPath,
+        "--slot",
+        "2",
+        "--kind",
+        "initials",
+        "--name",
+        "BZ 缩写",
+        "--id",
+        "sig_bz",
+      ],
+      env
+    );
+    assert.equal(impInitRes.code, 0, impInitRes.stderr);
+    const impInit = JSON.parse(impInitRes.stdout);
+    assert.equal(impInit.saved, true);
+    assert.equal(impInit.signature.source, "import");
+    assert.equal(impInit.signature.kind, "initials");
+    assert.equal(impInit.signature.preferred_slot, 2);
+    assert.equal(impInit.defaults["1"], "sig_cn_main");
+    assert.equal(impInit.defaults["2"], "sig_bz");
+
+    // Import rejects non-PNG file
+    const badPng = path.join(tmpRoot, "not-a-png.png");
+    fs.writeFileSync(badPng, "NOT_PNG_BYTES");
+    const badImpRes = await runCaptured(["signatures", "import", badPng], env);
+    assert.equal(badImpRes.code, 1);
+    assert.equal(JSON.parse(badImpRes.stderr).error, "invalid_signature_image");
+
+    // Reject invalid signature ID (path traversal)
+    const badIdRes = await runCaptured(
+      ["signatures", "import", initialsPngPath, "--id", "../escape", "--force"],
+      env
+    );
+    assert.equal(badIdRes.code, 1);
+    assert.equal(JSON.parse(badIdRes.stderr).error, "invalid_signature_id");
+
+    // 4. signatures default switches slot 1 default
+    const defRes = await runCaptured(["signatures", "default", "sig_cn_copy", "--slot", "1"], env);
+    assert.equal(defRes.code, 0, defRes.stderr);
+    assert.equal(JSON.parse(defRes.stdout).defaults["1"], "sig_cn_copy");
+    // Switch back to sig_cn_main
+    await runCaptured(["signatures", "default", "sig_cn_main", "--slot", "1"], env);
+
+    // 5. signatures list (via `sig list` alias and `--vault-dir` override)
+    const listRes = await runCaptured(["--vault-dir", vaultDir, "sig", "list"]);
+    assert.equal(listRes.code, 0, listRes.stderr);
+    const listData = JSON.parse(listRes.stdout);
+    assert.equal(listData.count, 3);
+    assert.deepEqual(listData.defaults, { "1": "sig_cn_main", "2": "sig_bz" });
+    assert.equal(listData.signatures.every((s) => s.file_exists === true), true);
+
+    // 6. Upload a brand-new unsigned contract -> verify upload reports saved_signatures
+    const unsignedPdf = path.join(tmpRoot, "unsigned-nda.pdf");
+    fs.writeFileSync(unsignedPdf, "FAKE_UNSIGNED_PDF");
+    const up2Res = await runCaptured(
+      ["upload", unsignedPdf, "--cache-dir", path.join(tmpRoot, "cache-v2")],
+      env
+    );
+    assert.equal(up2Res.code, 0, up2Res.stderr);
+    const up2 = JSON.parse(up2Res.stdout);
+    assert.equal(up2.saved_signatures.count, 3);
+    assert.equal(up2.saved_signatures.defaults["1"].id, "sig_cn_main");
+    assert.equal(up2.saved_signatures.defaults["2"].id, "sig_bz");
+
+    // 7. Apply default slot 1 WITHOUT --sign-token (must auto-fetch sign_token via GET /sessions/:id)
+    const reqStart = state.requests.length;
+    const apply1Res = await runCaptured(
+      ["signatures", "apply", up2.session_id, "--token", up2.workspace_token],
+      env
+    );
+    assert.equal(apply1Res.code, 0, apply1Res.stderr);
+    const apply1 = JSON.parse(apply1Res.stdout);
+    assert.equal(apply1.ok, true);
+    assert.equal(apply1.slot, 1);
+    assert.equal(apply1.signature_id, "sig_cn_main");
+    assert.equal(apply1.signing_status, "signed");
+    assert.equal(apply1.width, 400);
+    assert.equal(apply1.height, 150);
+
+    const apply1Reqs = state.requests.slice(reqStart);
+    assert.equal(apply1Reqs[0].method, "GET");
+    assert.equal(apply1Reqs[0].path, `/api/v1/sessions/${up2.session_id}`);
+    assert.equal(apply1Reqs[1].method, "POST");
+    assert.equal(apply1Reqs[1].path, `/api/v1/sign/${up2.sign_token}/slots/1`);
+    assert.match(apply1Reqs[1].contentType, /multipart\/form-data/i);
+
+    // Verify last_used_at was updated on sig_cn_main
+    const afterApplyList = JSON.parse((await runCaptured(["signatures", "list"], env)).stdout);
+    const mainEntry = afterApplyList.signatures.find((s) => s.id === "sig_cn_main");
+    assert.ok(typeof mainEntry.last_used_at === "string" && mainEntry.last_used_at.endsWith("Z"));
+
+    // 8. Apply slot 2 WITH explicit --sign-token and --id sig_bz (skips extra GET /sessions/:id)
+    const reqStart2 = state.requests.length;
+    const apply2Res = await runCaptured(
+      [
+        "signatures",
+        "apply",
+        up2.session_id,
+        "--token",
+        up2.workspace_token,
+        "--sign-token",
+        up2.sign_token,
+        "--id",
+        "sig_bz",
+        "--slot",
+        "2",
+      ],
+      env
+    );
+    assert.equal(apply2Res.code, 0, apply2Res.stderr);
+    const apply2 = JSON.parse(apply2Res.stdout);
+    assert.equal(apply2.slot, 2);
+    assert.equal(apply2.signature_id, "sig_bz");
+    assert.equal(apply2.width, 180);
+    assert.equal(apply2.height, 110);
+
+    const apply2Reqs = state.requests.slice(reqStart2);
+    assert.equal(apply2Reqs.length, 1);
+    assert.equal(apply2Reqs[0].method, "POST");
+    assert.equal(apply2Reqs[0].path, `/api/v1/sign/${up2.sign_token}/slots/2`);
+    const uploadedSlot2Png = state.sessions.get(up2.session_id).slotImages[2];
+    assert.equal(Buffer.compare(uploadedSlot2Png, initialsPngBytes), 0);
+
+    // 9. Delete sig_cn_main -> deletes file and clears defaults["1"]
+    const delRes = await runCaptured(["signatures", "delete", "sig_cn_main"], env);
+    assert.equal(delRes.code, 0, delRes.stderr);
+    const delData = JSON.parse(delRes.stdout);
+    assert.equal(delData.deleted, true);
+    assert.equal(delData.defaults["1"], null);
+    assert.equal(delData.defaults["2"], "sig_bz");
+    assert.equal(delData.remaining_count, 2);
+    assert.equal(fs.existsSync(save1.signature.local_png_path), false);
+
+    // Deleting non-existent ID returns signature_not_found
+    const delMissing = await runCaptured(["signatures", "delete", "sig_cn_main"], env);
+    assert.equal(delMissing.code, 1);
+    assert.equal(JSON.parse(delMissing.stderr).error, "signature_not_found");
+
+    // Tampered index.json with path traversal is rejected
+    const idxPath = path.join(vaultDir, "signatures", "index.json");
+    const rawIdx = JSON.parse(fs.readFileSync(idxPath, "utf8"));
+    rawIdx.signatures[0].file = "../../etc/passwd";
+    fs.writeFileSync(idxPath, JSON.stringify(rawIdx));
+    const tamperRes = await runCaptured(["signatures", "list"], env);
+    assert.equal(tamperRes.code, 1);
+    assert.equal(JSON.parse(tamperRes.stderr).error, "invalid_signature_path");
+  });
+
+  it("supports signer profile get/set/clear, empty-string field deletion, --json, permissions, and upload reporting", async () => {
+    const vaultDir = path.join(tmpRoot, "vault-profile");
+    const env = { QUICKSIGN_HOME: vaultDir, QUICKSIGN_API_URL: baseUrl };
+
+    // 1. Set fields via flags
+    const set1Res = await runCaptured(
+      [
+        "profile",
+        "set",
+        "--name",
+        "周泊舟",
+        "--name-en",
+        "Bo Zhou",
+        "--email",
+        "bo@example.com",
+        "--phone",
+        "13800138000",
+        "--address",
+        "北京市朝阳区",
+        "--address-en",
+        "Chaoyang, Beijing",
+        "--company",
+        "QuickSign Studio",
+        "--title",
+        "Founder",
+      ],
+      env
+    );
+    assert.equal(set1Res.code, 0, set1Res.stderr);
+    const set1 = JSON.parse(set1Res.stdout);
+    assert.equal(set1.ok, true);
+    assert.deepEqual(set1.profile, {
+      name: "周泊舟",
+      name_en: "Bo Zhou",
+      email: "bo@example.com",
+      phone: "13800138000",
+      address: "北京市朝阳区",
+      address_en: "Chaoyang, Beijing",
+      company: "QuickSign Studio",
+      title: "Founder",
+    });
+
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(vaultDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(set1.profile_path).mode & 0o777, 0o600);
+    }
+
+    // 2. Empty string clears a single key while keeping others
+    const set2Res = await runCaptured(["profile", "set", "--phone", "", "--title", "Creator"], env);
+    assert.equal(set2Res.code, 0, set2Res.stderr);
+    const set2 = JSON.parse(set2Res.stdout);
+    assert.equal("phone" in set2.profile, false);
+    assert.equal(set2.profile.title, "Creator");
+    assert.equal(set2.profile.name, "周泊舟");
+
+    // 3. --json @file updates and clears keys; unknown field rejected
+    const profJsonFile = path.join(tmpRoot, "profile-patch.json");
+    fs.writeFileSync(profJsonFile, JSON.stringify({ company: "", email: "new@example.com" }));
+    const set3Res = await runCaptured(["profile", "set", "--json", `@${profJsonFile}`], env);
+    assert.equal(set3Res.code, 0, set3Res.stderr);
+    const set3 = JSON.parse(set3Res.stdout);
+    assert.equal("company" in set3.profile, false);
+    assert.equal(set3.profile.email, "new@example.com");
+
+    const badFieldRes = await runCaptured(
+      ["profile", "set", "--json", JSON.stringify({ unknown_key: "x" })],
+      env
+    );
+    assert.equal(badFieldRes.code, 1);
+    assert.equal(JSON.parse(badFieldRes.stderr).error, "invalid_args");
+
+    // 4. profile get & upload report saved_profile
+    const getRes = await runCaptured(["profile", "get"], env);
+    assert.equal(getRes.code, 0, getRes.stderr);
+    const getData = JSON.parse(getRes.stdout);
+    assert.equal(getData.exists, true);
+    assert.equal(getData.profile.email, "new@example.com");
+
+    const srcPdf = path.join(tmpRoot, "profile-upload.pdf");
+    fs.writeFileSync(srcPdf, "FAKE_PDF");
+    const upRes = await runCaptured(
+      ["upload", srcPdf, "--cache-dir", path.join(tmpRoot, "cache-prof")],
+      env
+    );
+    assert.equal(upRes.code, 0, upRes.stderr);
+    const upData = JSON.parse(upRes.stdout);
+    assert.equal(upData.saved_profile.name, "周泊舟");
+    assert.equal(upData.saved_profile.email, "new@example.com");
+
+    // 5. profile clear removes file
+    const clrRes = await runCaptured(["profile", "clear"], env);
+    assert.equal(clrRes.code, 0, clrRes.stderr);
+    assert.equal(JSON.parse(clrRes.stdout).existed, true);
+    const afterClr = JSON.parse((await runCaptured(["profile", "get"], env)).stdout);
+    assert.equal(afterClr.exists, false);
+    assert.equal(afterClr.profile, null);
+  });
+
+  it("export --save-slot saves signature strictly BEFORE --destroy, and preserves session if slot save fails", async () => {
+    const vaultDir = path.join(tmpRoot, "vault-export-save");
+    const env = { QUICKSIGN_HOME: vaultDir, QUICKSIGN_API_URL: baseUrl };
+
+    const srcPdf = path.join(tmpRoot, "export-order.pdf");
+    fs.writeFileSync(srcPdf, "FAKE_PDF");
+    const up = JSON.parse(
+      (await runCaptured(["upload", srcPdf, "--cache-dir", path.join(tmpRoot, "cache-exp-save")], env)).stdout
+    );
+
+    // 1. Failing --save-slot 2 (unsigned) with --destroy MUST NOT destroy session
+    const failExp = await runCaptured(
+      [
+        "export",
+        up.session_id,
+        "--token",
+        up.workspace_token,
+        "--format",
+        "pdf",
+        "--out-dir",
+        path.join(tmpRoot, "out-fail-save"),
+        "--save-slot",
+        "2",
+        "--destroy",
+      ],
+      env
+    );
+    assert.equal(failExp.code, 1);
+    assert.equal(JSON.parse(failExp.stderr).error, "slot_not_signed");
+
+    // Session MUST still be alive!
+    const aliveRes = await runCaptured(["status", up.session_id, "--token", up.workspace_token], env);
+    assert.equal(aliveRes.code, 0, aliveRes.stderr);
+
+    // 2. Succeeding --save-slot 1 --save-name "合同签" --destroy executes export -> GET slot -> DELETE in exact order
+    const reqStart = state.requests.length;
+    const okExp = await runCaptured(
+      [
+        "export",
+        up.session_id,
+        "--token",
+        up.workspace_token,
+        "--format",
+        "pdf",
+        "--out-dir",
+        path.join(tmpRoot, "out-ok-save"),
+        "--source-file",
+        srcPdf,
+        "--save-slot",
+        "1",
+        "--save-name",
+        "合同签",
+        "--destroy",
+      ],
+      env
+    );
+    assert.equal(okExp.code, 0, okExp.stderr);
+    const expData = JSON.parse(okExp.stdout);
+    assert.equal(expData.destroyed, true);
+    assert.equal(expData.exported.length, 1);
+    assert.equal(fs.existsSync(expData.exported[0].path), true);
+    assert.equal(expData.saved_signature.saved, true);
+    assert.equal(expData.saved_signature.signature.name, "合同签");
+    assert.equal(fs.existsSync(expData.saved_signature.signature.local_png_path), true);
+
+    const seq = state.requests.slice(reqStart).map((r) => `${r.method} ${r.path}`);
+    assert.deepEqual(seq, [
+      `POST /api/v1/sessions/${up.session_id}/export`,
+      `GET /api/v1/sessions/${up.session_id}/slots/1/image`,
+      `DELETE /api/v1/sessions/${up.session_id}`,
+    ]);
+
+    // Session is now gone (410), while saved PNG remains safely on local disk
+    const goneRes = await runCaptured(["status", up.session_id, "--token", up.workspace_token], env);
+    assert.equal(goneRes.code, 1);
+    assert.equal(JSON.parse(goneRes.stderr).status, 410);
+    assert.equal(fs.existsSync(expData.saved_signature.signature.local_png_path), true);
+  });
+});
+
+// ============================================================================
+// 5. Vault Helper Unit Tests (PNG inspection, ID validation, path resolution)
+// ============================================================================
+
+describe("Signature vault helpers", () => {
+  it("validates PNG magic, IHDR dimensions, size limits, and computes sha256", () => {
+    const validPng = makeTestPng(256, 96, 0x33);
+    const info = inspectSignaturePng(validPng);
+    assert.equal(info.width, 256);
+    assert.equal(info.height, 96);
+    assert.equal(info.bytes, validPng.length);
+    assert.match(info.sha256, /^[0-9a-f]{64}$/);
+
+    assert.throws(() => inspectSignaturePng(Buffer.alloc(0)), (e) => e.code === "invalid_signature_image");
+    assert.throws(() => inspectSignaturePng(Buffer.from("not a png")), (e) => e.code === "invalid_signature_image");
+
+    // Bad dimensions (0x100)
+    const zeroW = Buffer.from(validPng);
+    zeroW.writeUInt32BE(0, 16);
+    assert.throws(() => inspectSignaturePng(zeroW), (e) => e.code === "invalid_signature_image");
+
+    // Oversized (>10MB)
+    const huge = Buffer.alloc(10 * 1024 * 1024 + 1);
+    assert.throws(() => inspectSignaturePng(huge), (e) => e.code === "signature_too_large");
+  });
+
+  it("strictly validates signature IDs and rejects traversal characters", () => {
+    assert.equal(validateSigId("sig_main-01"), "sig_main-01");
+    assert.equal(validateSigId("A".repeat(64)), "A".repeat(64));
+
+    for (const bad of ["", "../evil", "a/b", "a\\b", "sig.png", "has space", "中文id", "a".repeat(65)]) {
+      assert.throws(() => validateSigId(bad), (e) => e instanceof CliError && e.code === "invalid_signature_id");
+    }
+  });
+
+  it("resolves vault directory with precedence: --vault-dir > QUICKSIGN_HOME > ~/.quicksign", () => {
+    assert.equal(
+      resolveVaultDir({ "vault-dir": "/tmp/flag-vault" }, { QUICKSIGN_HOME: "/tmp/env-vault" }),
+      path.resolve("/tmp/flag-vault")
+    );
+    assert.equal(
+      resolveVaultDir({}, { QUICKSIGN_HOME: "/tmp/env-vault" }),
+      path.resolve("/tmp/env-vault")
+    );
+    assert.equal(resolveVaultDir({}, {}), path.join(os.homedir(), ".quicksign"));
   });
 });
