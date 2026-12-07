@@ -207,6 +207,7 @@ export const zhCN = {
     stripTitle: '复用本机签名',
     desktopStripHint: '点击直接应用到合同，无需扫码',
     mobileStripHint: '点选直接核对落点，免重写',
+    clickToApplyHint: '点击即用',
     privacyHint: '仅存本机浏览器，不上传云端',
     clearAllBtn: '清空本机签名',
     clearConfirmBtn: '确认清空',

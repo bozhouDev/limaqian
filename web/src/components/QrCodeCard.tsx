@@ -278,14 +278,14 @@ export const QrCodeCard: React.FC<QrCodeCardProps> = ({
                         </span>
                         <button
                           type="button"
-                          disabled={isSavingThis || savingSlot !== null}
+                          disabled={isSavingThis || savingSlot !== null || alreadySavedThis}
                           onClick={() => onSaveSlotToBrowser(slot)}
                           title={t.localSignatures.saveSlotTitle}
                           data-testid={`save-slot-${slot}-to-browser-btn`}
-                          className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border transition-colors disabled:opacity-60 ${
+                          className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border transition-colors ${
                             alreadySavedThis
-                              ? 'bg-emerald-100/80 border-emerald-300 text-emerald-800'
-                              : 'bg-white hover:bg-emerald-50 border-emerald-300 text-emerald-900 shadow-sm'
+                              ? 'bg-emerald-100/80 border-emerald-300 text-emerald-800 cursor-default'
+                              : 'bg-white hover:bg-emerald-50 border-emerald-300 text-emerald-900 shadow-sm disabled:opacity-60'
                           }`}
                         >
                           {isSavingThis ? (

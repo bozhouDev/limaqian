@@ -148,8 +148,13 @@ export function isLocalStorageAvailable(storage?: Storage | null): boolean {
     target.setItem(STORAGE_PROBE_KEY, '1');
     target.removeItem(STORAGE_PROBE_KEY);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    // MDN standard check: QuotaExceededError with existing keys means storage is enabled, just full
+    try {
+      return isQuotaError(err) && target.length > 0;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -263,7 +268,11 @@ export async function saveLocalSignature(
 ): Promise<SaveLocalSignatureResult> {
   const target = storage === undefined ? getDefaultStorage() : storage;
   if (!target || !isLocalStorageAvailable(target)) {
-    return { ok: false, items: [], error: 'unavailable' };
+    return {
+      ok: false,
+      items: target ? listSavedSignatures(target) : [],
+      error: 'unavailable',
+    };
   }
 
   const normalized = await downsampleSignatureDataUrl(
@@ -425,7 +434,29 @@ export function clearSavedSignatures(storage?: Storage | null): boolean {
 export async function fetchImageUrlAsDataUrl(
   url: string
 ): Promise<{ dataUrl: string; width: number; height: number }> {
-  const res = await fetch(url, { cache: 'no-store' });
+  const trimmedUrl = url.trim();
+  if (!trimmedUrl) {
+    throw new Error('Signature image URL is required');
+  }
+
+  let fetchUrl = trimmedUrl;
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmedUrl, window.location.origin);
+    } catch {
+      throw new Error('Invalid signature image URL');
+    }
+    if (parsed.origin !== window.location.origin) {
+      throw new Error('Cross-origin signature image URL is not allowed');
+    }
+    fetchUrl = parsed.toString();
+  }
+
+  const res = await fetch(fetchUrl, {
+    cache: 'no-store',
+    credentials: 'same-origin',
+  });
   if (!res.ok) {
     throw new Error(`Failed to fetch signature image (${res.status})`);
   }

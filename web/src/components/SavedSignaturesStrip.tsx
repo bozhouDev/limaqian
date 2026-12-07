@@ -226,7 +226,9 @@ export const SavedSignaturesStrip: React.FC<SavedSignaturesStripProps> = ({
           <span className="truncate">{t.localSignatures.privacyHint}</span>
         </span>
         {!isMobile && (
-          <span className="shrink-0 text-ink-400/90">点击即用</span>
+          <span className="shrink-0 text-ink-400/90">
+            {t.localSignatures.clickToApplyHint}
+          </span>
         )}
       </div>
     </section>

@@ -257,16 +257,18 @@ export const WorkspacePage: React.FC = () => {
 
   // Poll helper (used as SSE fallback & visibilitychange refresh)
   const refreshFromServer = useCallback(
-    async (notifyOnNewSignature = true) => {
-      if (!workspaceToken || expired) return;
+    async (notifyOnNewSignature = true): Promise<WorkspaceData | null> => {
+      if (!workspaceToken || expired) return null;
       try {
         const data = await getWorkspace(workspaceToken);
         applyServerSnapshot(data, { notifyOnNewSignature });
+        return data;
       } catch (err) {
         if (err instanceof ApiError && err.isExpiredOrDestroyed) {
           setExpired(true);
           setExpiredMessage(err.message);
         }
+        return null;
       }
     },
     [workspaceToken, expired, applyServerSnapshot]
@@ -611,6 +613,7 @@ export const WorkspacePage: React.FC = () => {
       }
 
       let saveWarning: string | null = null;
+      let savedArtToBrowser = false;
       if (options?.saveToBrowser) {
         const saveRes = await saveLocalSignature({
           dataUrl: trimmed.dataUrl,
@@ -620,7 +623,9 @@ export const WorkspacePage: React.FC = () => {
           label: options.label || t.localSignatures.defaultLabels.artFallback,
         });
         setSavedSignatures(saveRes.items);
-        if (!saveRes.ok) {
+        if (saveRes.ok) {
+          savedArtToBrowser = true;
+        } else {
           saveWarning =
             saveRes.error === 'quota_exceeded'
               ? t.localSignatures.quotaExceededToast
@@ -636,7 +641,14 @@ export const WorkspacePage: React.FC = () => {
       if (saveWarning) {
         pushToast(saveWarning, 'warning');
       }
-      await refreshFromServer(false);
+      const fresh = await refreshFromServer(false);
+      if (savedArtToBrowser) {
+        const slotKey = String(slot) as '1' | '2';
+        setSavedSlotStamps((prev) => ({
+          ...prev,
+          [slotKey]: fresh?.slots[slotKey]?.updated_at || 'signed',
+        }));
+      }
     },
     [flushSave, pushToast, refreshFromServer]
   );
@@ -658,7 +670,12 @@ export const WorkspacePage: React.FC = () => {
         setSigningStatus('signed');
         setMobileSheetOpen(false);
         pushToast(t.localSignatures.applySuccessToast(slot), 'success');
-        await refreshFromServer(false);
+        const fresh = await refreshFromServer(false);
+        const slotKey = String(slot) as '1' | '2';
+        setSavedSlotStamps((prev) => ({
+          ...prev,
+          [slotKey]: fresh?.slots[slotKey]?.updated_at || 'signed',
+        }));
       } catch (err) {
         if (err instanceof ApiError && err.isExpiredOrDestroyed) {
           setExpired(true);
