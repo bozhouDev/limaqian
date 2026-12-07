@@ -5,6 +5,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ExpiredView } from '../components/ExpiredView';
 import { QrCodeCard } from '../components/QrCodeCard';
 import { ToastContainer, type ToastMessage, type ToastTone } from '../components/Toast';
+import { ArtSignatureModal } from '../components/workspace/ArtSignatureModal';
 import {
   CanvasToolbar,
   type ActiveTool,
@@ -22,8 +23,10 @@ import {
   getWorkspace,
   resolveMobileSignUrl,
   saveFields,
+  submitMobileSignature,
 } from '../lib/api';
 import { getTodayFormatted } from '../lib/dates';
+import type { TrimmedSignature } from '../lib/signatureCanvas';
 import type {
   ExportFormat,
   FieldItem,
@@ -68,6 +71,7 @@ export const WorkspacePage: React.FC = () => {
   const [destroying, setDestroying] = useState(false);
   const [highlightQr, setHighlightQr] = useState(false);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [artModalOpen, setArtModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -78,6 +82,7 @@ export const WorkspacePage: React.FC = () => {
   const saveTimerRef = useRef<number | null>(null);
   const inFlightSaveRef = useRef<Promise<void> | null>(null);
   const lastSignedStampRef = useRef<string>('');
+  const suppressSseToastUntilRef = useRef<number>(0);
 
   fieldsRef.current = fields;
   workspaceRef.current = workspace;
@@ -272,7 +277,9 @@ export const WorkspacePage: React.FC = () => {
           lastSignedStampRef.current = `${payload.slots['1']?.updated_at ?? ''}|${payload.slots['2']?.updated_at ?? ''}`;
         }
         setSigningStatus(payload.signing_status ?? 'signed');
-        pushToast(t.workspace.sseSynced, 'success');
+        if (Date.now() > suppressSseToastUntilRef.current) {
+          pushToast(t.workspace.sseSynced, 'success');
+        }
       } catch {
         // fall through to refresh
       }
@@ -355,6 +362,7 @@ export const WorkspacePage: React.FC = () => {
 
   // Keyboard shortcuts
   useEffect(() => {
+    if (artModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isEditingInput =
@@ -383,7 +391,7 @@ export const WorkspacePage: React.FC = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTool, selectedFieldId, scheduleSave]);
+  }, [activeTool, selectedFieldId, scheduleSave, artModalOpen]);
 
   // Field operations
   const handlePlaceField = useCallback(
@@ -543,6 +551,41 @@ export const WorkspacePage: React.FC = () => {
     }
   };
 
+  const handleOpenArtSignature = useCallback(async () => {
+    if (signatureFields.length === 0) {
+      pushToast(t.workspace.noSignatureToast, 'warning');
+      return;
+    }
+    await flushSave();
+    setMobileSheetOpen(false);
+    setArtModalOpen(true);
+  }, [signatureFields.length, flushSave, pushToast]);
+
+  const handleApplyArtSignature = useCallback(
+    async (slot: SlotNumber, trimmed: TrimmedSignature) => {
+      const ws = workspaceRef.current;
+      if (!ws) return;
+      await flushSave();
+      suppressSseToastUntilRef.current = Date.now() + 2500;
+      try {
+        await submitMobileSignature(ws.sign_token, slot, trimmed.dataUrl);
+      } catch (err) {
+        if (err instanceof ApiError && err.isExpiredOrDestroyed) {
+          setArtModalOpen(false);
+          setExpired(true);
+          setExpiredMessage(err.message);
+          return;
+        }
+        throw err;
+      }
+      setSigningStatus('signed');
+      setArtModalOpen(false);
+      pushToast(t.artSign.applySuccessToast(slot), 'success');
+      await refreshFromServer(false);
+    },
+    [flushSave, pushToast, refreshFromServer]
+  );
+
   const handleExport = async (format: ExportFormat) => {
     if (!workspace) return;
     setExporting(format);
@@ -701,6 +744,7 @@ export const WorkspacePage: React.FC = () => {
           onFocusField={handleFocusField}
           onDeleteField={handleDeleteField}
           onBeforeCopyOrOpenMobile={flushSave}
+          onOpenArtSignature={() => void handleOpenArtSignature()}
         />
       </div>
 
@@ -733,10 +777,20 @@ export const WorkspacePage: React.FC = () => {
               slots={slots}
               signingStatus={signingStatus}
               onBeforeCopyOrOpen={flushSave}
+              onOpenArtSignature={() => void handleOpenArtSignature()}
             />
           </div>
         </div>
       )}
+
+      {/* Desktop Art Signature Generator Modal */}
+      <ArtSignatureModal
+        open={artModalOpen}
+        requiredSlots={requiredSlots}
+        slots={slots}
+        onClose={() => setArtModalOpen(false)}
+        onApply={handleApplyArtSignature}
+      />
 
       {/* Destroy Confirmation Modal */}
       <ConfirmDialog

@@ -7,6 +7,7 @@ import {
   ExternalLink,
   PenLine,
   Smartphone,
+  Sparkles,
 } from 'lucide-react';
 import { t } from '../i18n/zh-CN';
 import type { SigningStatus, SlotNumber, SlotsMap } from '../types/api';
@@ -19,6 +20,7 @@ interface QrCodeCardProps {
   signingStatus: SigningStatus;
   highlighted?: boolean;
   onBeforeCopyOrOpen?: () => Promise<void>;
+  onOpenArtSignature?: () => void;
 }
 
 export const QrCodeCard: React.FC<QrCodeCardProps> = ({
@@ -29,6 +31,7 @@ export const QrCodeCard: React.FC<QrCodeCardProps> = ({
   signingStatus,
   highlighted = false,
   onBeforeCopyOrOpen,
+  onOpenArtSignature,
 }) => {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
@@ -243,6 +246,23 @@ export const QrCodeCard: React.FC<QrCodeCardProps> = ({
               <ExternalLink className="w-3.5 h-3.5" />
             </a>
           </div>
+
+          {onOpenArtSignature && (
+            <div className="pt-2.5 border-t border-paper-200">
+              <button
+                type="button"
+                onClick={onOpenArtSignature}
+                data-testid="desktop-art-sign-btn"
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-accent bg-accent-soft/80 hover:bg-indigo-100/90 border border-accent-border transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>{t.artSign.desktopEntryBtn}</span>
+              </button>
+              <p className="mt-1.5 text-[11px] text-ink-400 text-center">
+                {t.artSign.desktopEntryHint}
+              </p>
+            </div>
+          )}
         </div>
       )}
     </div>

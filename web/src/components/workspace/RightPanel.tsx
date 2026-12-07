@@ -14,6 +14,7 @@ interface RightPanelProps {
   onFocusField: (field: FieldItem) => void;
   onDeleteField: (id: string) => void;
   onBeforeCopyOrOpenMobile: () => Promise<void>;
+  onOpenArtSignature?: () => void;
 }
 
 const FIELD_ICON = {
@@ -33,6 +34,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onFocusField,
   onDeleteField,
   onBeforeCopyOrOpenMobile,
+  onOpenArtSignature,
 }) => {
   const signatureFields = fields.filter((f) => f.type === 'signature');
   const requiredSlots = Array.from(
@@ -95,6 +97,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           signingStatus={signingStatus}
           highlighted={highlightQr}
           onBeforeCopyOrOpen={onBeforeCopyOrOpenMobile}
+          onOpenArtSignature={onOpenArtSignature}
         />
 
         {/* Placed Fields List */}

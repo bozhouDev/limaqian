@@ -4,7 +4,9 @@ import {
   Eraser,
   Maximize2,
   Minimize2,
+  PenLine,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 import { t } from '../../i18n/zh-CN';
 import {
@@ -15,8 +17,10 @@ import {
   type TrimmedSignature,
 } from '../../lib/signatureCanvas';
 import type { SlotNumber } from '../../types/api';
+import { ArtSignatureGenerator } from '../ArtSignatureGenerator';
 
 type InkColor = '#000000' | '#0B3D91';
+type SignMode = 'handwrite' | 'art';
 
 interface SignaturePadProps {
   fileName: string;
@@ -33,6 +37,7 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
   onFirstStroke,
   onNext,
 }) => {
+  const [signMode, setSignMode] = useState<SignMode>('handwrite');
   const [inkColor, setInkColor] = useState<InkColor>('#000000');
   const [strokeCount, setStrokeCount] = useState(0);
   const [rotatedFullscreen, setRotatedFullscreen] = useState(false);
@@ -123,6 +128,7 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
   }, []);
 
   useEffect(() => {
+    if (signMode !== 'handwrite') return;
     const raf = requestAnimationFrame(syncCanvasResolution);
     const wrap = wrapRef.current;
     if (!wrap) return () => cancelAnimationFrame(raf);
@@ -135,7 +141,21 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
       cancelAnimationFrame(raf);
       ro.disconnect();
     };
-  }, [syncCanvasResolution, rotatedFullscreen, isNativeLandscape]);
+  }, [syncCanvasResolution, rotatedFullscreen, isNativeLandscape, signMode]);
+
+  const notifyWritingOnce = useCallback(() => {
+    if (!notifiedWritingRef.current) {
+      notifiedWritingRef.current = true;
+      onFirstStroke();
+    }
+  }, [onFirstStroke]);
+
+  const handleChangeSignMode = (nextMode: SignMode) => {
+    if (nextMode === 'art' && rotatedFullscreen) {
+      setRotatedFullscreen(false);
+    }
+    setSignMode(nextMode);
+  };
 
   const redraw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -188,10 +208,7 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
     setStrokeCount(strokesRef.current.length);
     redraw();
 
-    if (!notifiedWritingRef.current) {
-      notifiedWritingRef.current = true;
-      onFirstStroke();
-    }
+    notifyWritingOnce();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -332,8 +349,8 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
             </div>
           </div>
 
-          {/* Landscape canvas toggle (hidden when viewport is already native landscape) */}
-          {!isNativeLandscape && (
+          {/* Landscape canvas toggle (handwrite mode only; hidden in native landscape) */}
+          {signMode === 'handwrite' && !isNativeLandscape && (
             <button
               type="button"
               onClick={() => setRotatedFullscreen((v) => !v)}
@@ -358,181 +375,240 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
             </button>
           )}
         </div>
+
+        {/* Mode Switcher: Handwrite vs Art Signature */}
+        <div
+          className={`${compactBar ? 'mt-1.5' : 'mt-2'} grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-paper-100 border border-paper-200`}
+          role="tablist"
+          aria-label="签名方式"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={signMode === 'handwrite'}
+            onClick={() => handleChangeSignMode('handwrite')}
+            data-testid="sign-mode-handwrite"
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-all ${
+              compactBar ? 'py-1 px-2' : 'py-1.5 px-2.5'
+            } ${
+              signMode === 'handwrite'
+                ? 'bg-white text-ink-900 shadow-sm border border-paper-200/80'
+                : 'text-ink-500 hover:text-ink-900 border border-transparent'
+            }`}
+          >
+            <PenLine className="w-3.5 h-3.5 shrink-0 text-accent" />
+            <span>{t.artSign.modeHandwrite}</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={signMode === 'art'}
+            onClick={() => handleChangeSignMode('art')}
+            data-testid="sign-mode-art"
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-all ${
+              compactBar ? 'py-1 px-2' : 'py-1.5 px-2.5'
+            } ${
+              signMode === 'art'
+                ? 'bg-white text-accent shadow-sm border border-paper-200/80'
+                : 'text-ink-500 hover:text-ink-900 border border-transparent'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0 text-accent" />
+            <span>{t.artSign.modeArt}</span>
+          </button>
+        </div>
       </header>
 
-      {/* Main Handwriting Canvas Area */}
-      <main className={`flex-1 min-h-0 flex flex-col ${compactBar ? 'p-2' : 'p-3'}`}>
-        <div
-          ref={wrapRef}
-          className="relative flex-1 min-h-0 w-full rounded-2xl border border-paper-300 shadow-card signature-guide-bg overflow-hidden"
-        >
-          {!hasInk && (
-            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center select-none">
-              <p className="text-sm sm:text-base font-serif text-ink-400/80 tracking-wide">
-                {t.mobile.canvasPlaceholder}
-              </p>
-              <p className="mt-1 text-[11px] text-ink-400/70">
-                支持手指或手写笔 · 提交时自动裁去四周空白
-              </p>
+      {signMode === 'art' ? (
+        <ArtSignatureGenerator
+          key={activeSlot}
+          variant="mobile"
+          submitLabel={t.mobile.nextBtn}
+          submitTestId="mobile-next-btn"
+          onFirstInput={notifyWritingOnce}
+          onGenerate={(trimmed) => {
+            setRotatedFullscreen(false);
+            onNext(trimmed);
+          }}
+        />
+      ) : (
+        <>
+          {/* Main Handwriting Canvas Area */}
+          <main className={`flex-1 min-h-0 flex flex-col ${compactBar ? 'p-2' : 'p-3'}`}>
+            <div
+              ref={wrapRef}
+              className="relative flex-1 min-h-0 w-full rounded-2xl border border-paper-300 shadow-card signature-guide-bg overflow-hidden"
+            >
+              {!hasInk && (
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center select-none">
+                  <p className="text-sm sm:text-base font-serif text-ink-400/80 tracking-wide">
+                    {t.mobile.canvasPlaceholder}
+                  </p>
+                  <p className="mt-1 text-[11px] text-ink-400/70">
+                    支持手指或手写笔 · 提交时自动裁去四周空白
+                  </p>
+                </div>
+              )}
+
+              <canvas
+                ref={canvasRef}
+                data-testid="mobile-signature-canvas"
+                style={{ touchAction: 'none' }}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={finishPointer}
+                onPointerCancel={finishPointer}
+                className="block w-full h-full cursor-crosshair select-none"
+              />
             </div>
-          )}
+          </main>
 
-          <canvas
-            ref={canvasRef}
-            data-testid="mobile-signature-canvas"
-            style={{ touchAction: 'none' }}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={finishPointer}
-            onPointerCancel={finishPointer}
-            className="block w-full h-full cursor-crosshair select-none"
-          />
-        </div>
-      </main>
+          {/* Bottom Control Bar */}
+          <footer
+            className={`shrink-0 bg-white border-t border-paper-300 px-3.5 ${
+              compactBar ? 'py-2' : 'pt-2.5 safe-area-bottom'
+            }`}
+          >
+            {compactBar ? (
+              /* Single-row ultra-compact landscape bar */
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {(['#000000', '#0B3D91'] as InkColor[]).map((c) => {
+                    const selected = inkColor === c;
+                    return (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setInkColor(c)}
+                        data-testid={c === '#000000' ? 'ink-black' : 'ink-blue'}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
+                          selected
+                            ? 'border-accent bg-accent-soft text-accent'
+                            : 'border-paper-300 bg-white text-ink-700'
+                        }`}
+                      >
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0"
+                          style={{ backgroundColor: c }}
+                        />
+                        <span>{c === '#000000' ? t.mobile.inkBlack : t.mobile.inkBlue}</span>
+                      </button>
+                    );
+                  })}
 
-      {/* Bottom Control Bar */}
-      <footer
-        className={`shrink-0 bg-white border-t border-paper-300 px-3.5 ${
-          compactBar ? 'py-2' : 'pt-2.5 safe-area-bottom'
-        }`}
-      >
-        {compactBar ? (
-          /* Single-row ultra-compact landscape bar */
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <div className="flex items-center gap-1.5 shrink-0">
-              {(['#000000', '#0B3D91'] as InkColor[]).map((c) => {
-                const selected = inkColor === c;
-                return (
                   <button
-                    key={c}
                     type="button"
-                    onClick={() => setInkColor(c)}
-                    data-testid={c === '#000000' ? 'ink-black' : 'ink-blue'}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
-                      selected
-                        ? 'border-accent bg-accent-soft text-accent'
-                        : 'border-paper-300 bg-white text-ink-700'
-                    }`}
+                    disabled={!hasInk}
+                    onClick={handleUndo}
+                    data-testid="mobile-undo-btn"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border border-paper-300 text-ink-700 disabled:opacity-40"
                   >
-                    <span
-                      className="w-3 h-3 rounded-full shrink-0"
-                      style={{ backgroundColor: c }}
-                    />
-                    <span>{c === '#000000' ? t.mobile.inkBlack : t.mobile.inkBlue}</span>
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.mobile.undoBtn}</span>
                   </button>
-                );
-              })}
 
-              <button
-                type="button"
-                disabled={!hasInk}
-                onClick={handleUndo}
-                data-testid="mobile-undo-btn"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border border-paper-300 text-ink-700 disabled:opacity-40"
-              >
-                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                <span>{t.mobile.undoBtn}</span>
-              </button>
+                  <button
+                    type="button"
+                    disabled={!hasInk}
+                    onClick={handleClear}
+                    data-testid="mobile-clear-btn"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border border-paper-300 text-ink-700 disabled:opacity-40"
+                  >
+                    <Eraser className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.mobile.clearBtn}</span>
+                  </button>
+                </div>
 
-              <button
-                type="button"
-                disabled={!hasInk}
-                onClick={handleClear}
-                data-testid="mobile-clear-btn"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border border-paper-300 text-ink-700 disabled:opacity-40"
-              >
-                <Eraser className="w-3.5 h-3.5 shrink-0" />
-                <span>{t.mobile.clearBtn}</span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  disabled={!hasInk}
+                  onClick={handleProceed}
+                  data-testid="mobile-next-btn"
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold transition-colors disabled:opacity-40 shrink-0"
+                >
+                  <span>{t.mobile.nextBtn}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              /* Portrait 2-row ergonomic bar */
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-1.5 min-w-0">
+                  {/* Ink colors */}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {(['#000000', '#0B3D91'] as InkColor[]).map((c) => {
+                      const selected = inkColor === c;
+                      const fullLabel = c === '#000000' ? t.mobile.inkBlack : t.mobile.inkBlue;
+                      const shortLabel = c === '#000000' ? '黑笔' : '深蓝';
+                      return (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => setInkColor(c)}
+                          title={fullLabel}
+                          aria-label={fullLabel}
+                          data-testid={c === '#000000' ? 'ink-black' : 'ink-blue'}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
+                            selected
+                              ? 'border-accent bg-accent-soft text-accent'
+                              : 'border-paper-300 bg-paper-50 text-ink-700'
+                          }`}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-full shrink-0"
+                            style={{ backgroundColor: c }}
+                          />
+                          <span>{shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-            <button
-              type="button"
-              disabled={!hasInk}
-              onClick={handleProceed}
-              data-testid="mobile-next-btn"
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold transition-colors disabled:opacity-40 shrink-0"
-            >
-              <span>{t.mobile.nextBtn}</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        ) : (
-          /* Portrait 2-row ergonomic bar */
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-1.5 min-w-0">
-              {/* Ink colors */}
-              <div className="flex items-center gap-1.5 shrink-0">
-                {(['#000000', '#0B3D91'] as InkColor[]).map((c) => {
-                  const selected = inkColor === c;
-                  const fullLabel = c === '#000000' ? t.mobile.inkBlack : t.mobile.inkBlue;
-                  const shortLabel = c === '#000000' ? '黑笔' : '深蓝';
-                  return (
+                  {/* Undo & Clear */}
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
-                      key={c}
                       type="button"
-                      onClick={() => setInkColor(c)}
-                      title={fullLabel}
-                      aria-label={fullLabel}
-                      data-testid={c === '#000000' ? 'ink-black' : 'ink-blue'}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
-                        selected
-                          ? 'border-accent bg-accent-soft text-accent'
-                          : 'border-paper-300 bg-paper-50 text-ink-700'
-                      }`}
+                      disabled={!hasInk}
+                      onClick={handleUndo}
+                      title={t.mobile.undoBtn}
+                      aria-label={t.mobile.undoBtn}
+                      data-testid="mobile-undo-btn"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border border-paper-300 bg-white text-ink-700 active:bg-paper-100 disabled:opacity-40"
                     >
-                      <span
-                        className="w-3 h-3 rounded-full shrink-0"
-                        style={{ backgroundColor: c }}
-                      />
-                      <span>{shortLabel}</span>
+                      <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                      <span>撤销</span>
                     </button>
-                  );
-                })}
-              </div>
+                    <button
+                      type="button"
+                      disabled={!hasInk}
+                      onClick={handleClear}
+                      title={t.mobile.clearBtn}
+                      aria-label={t.mobile.clearBtn}
+                      data-testid="mobile-clear-btn"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border border-paper-300 bg-white text-ink-700 active:bg-paper-100 disabled:opacity-40"
+                    >
+                      <Eraser className="w-3.5 h-3.5 shrink-0" />
+                      <span>清空</span>
+                    </button>
+                  </div>
+                </div>
 
-              {/* Undo & Clear */}
-              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   disabled={!hasInk}
-                  onClick={handleUndo}
-                  title={t.mobile.undoBtn}
-                  aria-label={t.mobile.undoBtn}
-                  data-testid="mobile-undo-btn"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border border-paper-300 bg-white text-ink-700 active:bg-paper-100 disabled:opacity-40"
+                  onClick={handleProceed}
+                  data-testid="mobile-next-btn"
+                  className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-accent hover:bg-accent-hover active:scale-[0.99] text-white text-sm font-semibold shadow-sm transition-all disabled:opacity-40 disabled:cursor-not-allowed"
                 >
-                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                  <span>撤销</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasInk}
-                  onClick={handleClear}
-                  title={t.mobile.clearBtn}
-                  aria-label={t.mobile.clearBtn}
-                  data-testid="mobile-clear-btn"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border border-paper-300 bg-white text-ink-700 active:bg-paper-100 disabled:opacity-40"
-                >
-                  <Eraser className="w-3.5 h-3.5 shrink-0" />
-                  <span>清空</span>
+                  <span>{t.mobile.nextBtn}</span>
+                  <ArrowRight className="w-4 h-4" />
                 </button>
               </div>
-            </div>
-
-            <button
-              type="button"
-              disabled={!hasInk}
-              onClick={handleProceed}
-              data-testid="mobile-next-btn"
-              className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-accent hover:bg-accent-hover active:scale-[0.99] text-white text-sm font-semibold shadow-sm transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <span>{t.mobile.nextBtn}</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
-        )}
-      </footer>
+            )}
+          </footer>
+        </>
+      )}
     </div>
   );
 };

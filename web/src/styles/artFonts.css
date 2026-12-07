@@ -1,0 +1,20 @@
+/*
+ * Offline-bundled calligraphic & script font faces for QuickSign Art Signatures.
+ * All assets are resolved locally by Vite (zero external CDN / Google Fonts requests).
+ *
+ * Families included:
+ * - 'Liu Jian Mao Cao'   (流江毛草 — 狂草/一笔签)
+ * - 'Long Cang'          (龙藏体   — 潇洒行草)
+ * - 'hongleixingshu'     (鸿雷行书 — 商务行书)
+ * - 'Ma Shan Zheng'      (马善政   — 豪迈毛笔)
+ * - 'Zhi Mang Xing'      (志莽行书 — 飘逸星签/连笔)
+ * - 'Great Vibes'        (欧美花体 — 花体花签)
+ * - 'Alex Brush'         (洒脱斜笔 — 星签英文衔接)
+ */
+@import '@fontsource/liu-jian-mao-cao/index.css';
+@import '@fontsource/long-cang/index.css';
+@import '@fontsource/zhi-mang-xing/index.css';
+@import '@fontsource/ma-shan-zheng/index.css';
+@import '@fontsource/great-vibes/index.css';
+@import '@fontsource/alex-brush/index.css';
+@import 'cn-fontsource-hongleixingshu-regular/font.css';
