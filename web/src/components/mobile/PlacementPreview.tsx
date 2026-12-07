@@ -12,6 +12,9 @@ interface PlacementPreviewProps {
   placements: MobilePlacement[];
   trimmedSignature: TrimmedSignature;
   submitting: boolean;
+  canSaveToBrowser?: boolean;
+  saveToBrowser?: boolean;
+  onChangeSaveToBrowser?: (checked: boolean) => void;
   onResign: () => void;
   onSubmit: () => void;
 }
@@ -23,6 +26,9 @@ export const PlacementPreview: React.FC<PlacementPreviewProps> = ({
   placements,
   trimmedSignature,
   submitting,
+  canSaveToBrowser = false,
+  saveToBrowser = false,
+  onChangeSaveToBrowser,
   onResign,
   onSubmit,
 }) => {
@@ -184,6 +190,29 @@ export const PlacementPreview: React.FC<PlacementPreviewProps> = ({
 
       {/* Bottom Action Bar */}
       <footer className="shrink-0 bg-white border-t border-paper-300 px-3.5 pt-2.5 safe-area-bottom">
+        {canSaveToBrowser && onChangeSaveToBrowser && (
+          <div className="max-w-lg mx-auto mb-2.5 px-1">
+            <label className="flex items-start gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={saveToBrowser}
+                disabled={submitting}
+                onChange={(e) => onChangeSaveToBrowser(e.target.checked)}
+                data-testid="mobile-save-to-browser-checkbox"
+                className="mt-0.5 w-4 h-4 rounded border-paper-300 text-accent accent-[#1E3A8A] focus:ring-accent cursor-pointer shrink-0"
+              />
+              <span className="min-w-0 leading-snug">
+                <span className="block text-xs font-medium text-ink-800">
+                  {t.localSignatures.mobileOptInLabel}
+                </span>
+                <span className="block text-[10px] text-ink-400">
+                  {t.localSignatures.mobileOptInHint}
+                </span>
+              </span>
+            </label>
+          </div>
+        )}
+
         <div className="max-w-lg mx-auto grid grid-cols-2 gap-2.5">
           <button
             type="button"

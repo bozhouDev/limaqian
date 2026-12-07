@@ -5,7 +5,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ExpiredView } from '../components/ExpiredView';
 import { QrCodeCard } from '../components/QrCodeCard';
 import { ToastContainer, type ToastMessage, type ToastTone } from '../components/Toast';
-import { ArtSignatureModal } from '../components/workspace/ArtSignatureModal';
+import { ArtSignatureModal, type ArtApplyOptions } from '../components/workspace/ArtSignatureModal';
 import {
   CanvasToolbar,
   type ActiveTool,
@@ -18,6 +18,7 @@ import { WorkspaceHeader } from '../components/workspace/WorkspaceHeader';
 import { t } from '../i18n/zh-CN';
 import {
   ApiError,
+  buildAssetUrl,
   destroySession,
   exportDocument,
   getWorkspace,
@@ -26,6 +27,17 @@ import {
   submitMobileSignature,
 } from '../lib/api';
 import { getTodayFormatted } from '../lib/dates';
+import {
+  STORAGE_KEY as LOCAL_SIG_STORAGE_KEY,
+  clearSavedSignatures,
+  deleteSavedSignature,
+  fetchImageUrlAsDataUrl,
+  isLocalStorageAvailable,
+  listSavedSignatures,
+  saveLocalSignature,
+  touchSavedSignature,
+  type SavedLocalSignature,
+} from '../lib/localSignatureStore';
 import type { TrimmedSignature } from '../lib/signatureCanvas';
 import type {
   ExportFormat,
@@ -73,6 +85,14 @@ export const WorkspacePage: React.FC = () => {
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [artModalOpen, setArtModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const [storageAvailable] = useState(() => isLocalStorageAvailable());
+  const [savedSignatures, setSavedSignatures] = useState<SavedLocalSignature[]>(() =>
+    listSavedSignatures()
+  );
+  const [applyingSavedId, setApplyingSavedId] = useState<string | null>(null);
+  const [savingSlot, setSavingSlot] = useState<SlotNumber | null>(null);
+  const [savedSlotStamps, setSavedSlotStamps] = useState<Partial<Record<'1' | '2', string>>>({});
 
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const fieldsRef = useRef<FieldItem[]>([]);
@@ -222,6 +242,17 @@ export const WorkspacePage: React.FC = () => {
         window.clearTimeout(saveTimerRef.current);
       }
     };
+  }, []);
+
+  // Sync browser-local saved signatures across tabs (e.g. if saved in mobile preview tab)
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === LOCAL_SIG_STORAGE_KEY) {
+        setSavedSignatures(listSavedSignatures());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, []);
 
   // Poll helper (used as SSE fallback & visibilitychange refresh)
@@ -562,7 +593,7 @@ export const WorkspacePage: React.FC = () => {
   }, [signatureFields.length, flushSave, pushToast]);
 
   const handleApplyArtSignature = useCallback(
-    async (slot: SlotNumber, trimmed: TrimmedSignature) => {
+    async (slot: SlotNumber, trimmed: TrimmedSignature, options?: ArtApplyOptions) => {
       const ws = workspaceRef.current;
       if (!ws) return;
       await flushSave();
@@ -578,13 +609,145 @@ export const WorkspacePage: React.FC = () => {
         }
         throw err;
       }
+
+      let saveWarning: string | null = null;
+      if (options?.saveToBrowser) {
+        const saveRes = await saveLocalSignature({
+          dataUrl: trimmed.dataUrl,
+          width: trimmed.width,
+          height: trimmed.height,
+          source: 'art',
+          label: options.label || t.localSignatures.defaultLabels.artFallback,
+        });
+        setSavedSignatures(saveRes.items);
+        if (!saveRes.ok) {
+          saveWarning =
+            saveRes.error === 'quota_exceeded'
+              ? t.localSignatures.quotaExceededToast
+              : saveRes.error === 'unavailable'
+                ? t.localSignatures.storageUnavailableToast
+                : t.localSignatures.saveFailedToast;
+        }
+      }
+
       setSigningStatus('signed');
       setArtModalOpen(false);
       pushToast(t.artSign.applySuccessToast(slot), 'success');
+      if (saveWarning) {
+        pushToast(saveWarning, 'warning');
+      }
       await refreshFromServer(false);
     },
     [flushSave, pushToast, refreshFromServer]
   );
+
+  const handleApplySavedSignature = useCallback(
+    async (slot: SlotNumber, sig: SavedLocalSignature) => {
+      const ws = workspaceRef.current;
+      if (!ws || applyingSavedId) return;
+      if (signatureFields.length === 0) {
+        pushToast(t.workspace.noSignatureToast, 'warning');
+        return;
+      }
+      setApplyingSavedId(sig.id);
+      try {
+        await flushSave();
+        suppressSseToastUntilRef.current = Date.now() + 2500;
+        await submitMobileSignature(ws.sign_token, slot, sig.dataUrl);
+        setSavedSignatures(touchSavedSignature(sig.id));
+        setSigningStatus('signed');
+        setMobileSheetOpen(false);
+        pushToast(t.localSignatures.applySuccessToast(slot), 'success');
+        await refreshFromServer(false);
+      } catch (err) {
+        if (err instanceof ApiError && err.isExpiredOrDestroyed) {
+          setExpired(true);
+          setExpiredMessage(err.message);
+        } else if (err instanceof ApiError) {
+          pushToast(err.message, 'error');
+        } else {
+          pushToast(t.localSignatures.applyFailedToast, 'error');
+        }
+      } finally {
+        setApplyingSavedId(null);
+      }
+    },
+    [applyingSavedId, signatureFields.length, flushSave, pushToast, refreshFromServer]
+  );
+
+  const handleSaveSlotToBrowser = useCallback(
+    async (slot: SlotNumber) => {
+      const ws = workspaceRef.current;
+      const slotKey = String(slot) as '1' | '2';
+      const slotInfo = slots[slotKey];
+      if (!ws || !slotInfo?.signed || !slotInfo.image_url || savingSlot !== null) return;
+
+      if (!storageAvailable) {
+        pushToast(t.localSignatures.storageUnavailableToast, 'warning');
+        return;
+      }
+
+      setSavingSlot(slot);
+      try {
+        const imgUrl = buildAssetUrl(
+          slotInfo.image_url,
+          workspaceToken,
+          slotInfo.updated_at || String(Date.now())
+        );
+        const { dataUrl, width, height } = await fetchImageUrlAsDataUrl(imgUrl);
+        const res = await saveLocalSignature({
+          dataUrl,
+          width: width || slotInfo.width || 0,
+          height: height || slotInfo.height || 0,
+          source: 'handwrite',
+          label:
+            slot === 1
+              ? t.localSignatures.defaultLabels.slot1Handwrite
+              : t.localSignatures.defaultLabels.slot2Handwrite,
+        });
+        setSavedSignatures(res.items);
+        if (res.ok) {
+          setSavedSlotStamps((prev) => ({
+            ...prev,
+            [slotKey]: slotInfo.updated_at || 'signed',
+          }));
+          pushToast(
+            res.deduplicated
+              ? t.localSignatures.savedDedupToast
+              : t.localSignatures.savedSuccessToast,
+            'success'
+          );
+        } else if (res.error === 'quota_exceeded') {
+          pushToast(t.localSignatures.quotaExceededToast, 'warning');
+        } else if (res.error === 'unavailable') {
+          pushToast(t.localSignatures.storageUnavailableToast, 'warning');
+        } else {
+          pushToast(t.localSignatures.saveFailedToast, 'error');
+        }
+      } catch {
+        pushToast(t.localSignatures.saveFailedToast, 'error');
+      } finally {
+        setSavingSlot(null);
+      }
+    },
+    [slots, savingSlot, storageAvailable, workspaceToken, pushToast]
+  );
+
+  const handleDeleteSavedSignature = useCallback(
+    (id: string) => {
+      setSavedSignatures(deleteSavedSignature(id));
+      setSavedSlotStamps({});
+      pushToast(t.localSignatures.deletedToast, 'info');
+    },
+    [pushToast]
+  );
+
+  const handleClearSavedSignatures = useCallback(() => {
+    clearSavedSignatures();
+    setSavedSignatures([]);
+    setSavedSlotStamps({});
+    pushToast(t.localSignatures.clearedToast, 'info');
+  }, [pushToast]);
 
   const handleExport = async (format: ExportFormat) => {
     if (!workspace) return;
@@ -745,6 +908,15 @@ export const WorkspacePage: React.FC = () => {
           onDeleteField={handleDeleteField}
           onBeforeCopyOrOpenMobile={flushSave}
           onOpenArtSignature={() => void handleOpenArtSignature()}
+          savedSignatures={savedSignatures}
+          storageAvailable={storageAvailable}
+          applyingSavedId={applyingSavedId}
+          savingSlot={savingSlot}
+          savedSlotStamps={savedSlotStamps}
+          onApplySavedSignature={(slot, sig) => void handleApplySavedSignature(slot, sig)}
+          onDeleteSavedSignature={handleDeleteSavedSignature}
+          onClearSavedSignatures={handleClearSavedSignatures}
+          onSaveSlotToBrowser={(slot) => void handleSaveSlotToBrowser(slot)}
         />
       </div>
 
@@ -755,7 +927,7 @@ export const WorkspacePage: React.FC = () => {
           onClick={() => setMobileSheetOpen(false)}
         >
           <div
-            className="w-full max-w-sm bg-paper-50 rounded-2xl border border-paper-300 shadow-float p-4 animate-fade-up"
+            className="w-full max-w-sm max-h-[90dvh] overflow-y-auto bg-paper-50 rounded-2xl border border-paper-300 shadow-float p-4 animate-fade-up"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between mb-3 px-1">
@@ -778,6 +950,15 @@ export const WorkspacePage: React.FC = () => {
               signingStatus={signingStatus}
               onBeforeCopyOrOpen={flushSave}
               onOpenArtSignature={() => void handleOpenArtSignature()}
+              savedSignatures={savedSignatures}
+              storageAvailable={storageAvailable}
+              applyingSavedId={applyingSavedId}
+              savingSlot={savingSlot}
+              savedSlotStamps={savedSlotStamps}
+              onApplySavedSignature={(slot, sig) => void handleApplySavedSignature(slot, sig)}
+              onDeleteSavedSignature={handleDeleteSavedSignature}
+              onClearSavedSignatures={handleClearSavedSignatures}
+              onSaveSlotToBrowser={(slot) => void handleSaveSlotToBrowser(slot)}
             />
           </div>
         </div>
@@ -788,6 +969,7 @@ export const WorkspacePage: React.FC = () => {
         open={artModalOpen}
         requiredSlots={requiredSlots}
         slots={slots}
+        storageAvailable={storageAvailable}
         onClose={() => setArtModalOpen(false)}
         onApply={handleApplyArtSignature}
       />

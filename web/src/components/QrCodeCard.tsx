@@ -1,16 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
+  BookmarkCheck,
+  BookmarkPlus,
   Check,
   CheckCircle2,
   Copy,
   ExternalLink,
+  Loader2,
   PenLine,
   Smartphone,
   Sparkles,
 } from 'lucide-react';
 import { t } from '../i18n/zh-CN';
+import type { SavedLocalSignature } from '../lib/localSignatureStore';
 import type { SigningStatus, SlotNumber, SlotsMap } from '../types/api';
+import { SavedSignaturesStrip } from './SavedSignaturesStrip';
 
 interface QrCodeCardProps {
   mobileSignUrl: string;
@@ -21,6 +26,15 @@ interface QrCodeCardProps {
   highlighted?: boolean;
   onBeforeCopyOrOpen?: () => Promise<void>;
   onOpenArtSignature?: () => void;
+  savedSignatures?: SavedLocalSignature[];
+  storageAvailable?: boolean;
+  applyingSavedId?: string | null;
+  savingSlot?: SlotNumber | null;
+  savedSlotStamps?: Partial<Record<'1' | '2', string>>;
+  onApplySavedSignature?: (slot: SlotNumber, sig: SavedLocalSignature) => void;
+  onDeleteSavedSignature?: (id: string) => void;
+  onClearSavedSignatures?: () => void;
+  onSaveSlotToBrowser?: (slot: SlotNumber) => void;
 }
 
 export const QrCodeCard: React.FC<QrCodeCardProps> = ({
@@ -32,9 +46,30 @@ export const QrCodeCard: React.FC<QrCodeCardProps> = ({
   highlighted = false,
   onBeforeCopyOrOpen,
   onOpenArtSignature,
+  savedSignatures = [],
+  storageAvailable = false,
+  applyingSavedId = null,
+  savingSlot = null,
+  savedSlotStamps = {},
+  onApplySavedSignature,
+  onDeleteSavedSignature,
+  onClearSavedSignatures,
+  onSaveSlotToBrowser,
 }) => {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
+  const [targetSlot, setTargetSlot] = useState<SlotNumber>(() => {
+    const firstUnsigned = requiredSlots.find((s) => !slots[String(s) as '1' | '2']?.signed);
+    return firstUnsigned ?? requiredSlots[0] ?? 1;
+  });
+
+  useEffect(() => {
+    if (requiredSlots.length === 0) return;
+    if (!requiredSlots.includes(targetSlot)) {
+      const firstUnsigned = requiredSlots.find((s) => !slots[String(s) as '1' | '2']?.signed);
+      setTargetSlot(firstUnsigned ?? requiredSlots[0]);
+    }
+  }, [requiredSlots, slots, targetSlot]);
 
   useEffect(() => {
     if (!hasSignatureFields || !mobileSignUrl) {
@@ -162,6 +197,24 @@ export const QrCodeCard: React.FC<QrCodeCardProps> = ({
         </div>
       ) : (
         <div className="space-y-3">
+          {/* One-click reuse from browser-local saved signatures (no phone QR needed) */}
+          {savedSignatures.length > 0 &&
+            onApplySavedSignature &&
+            onDeleteSavedSignature &&
+            onClearSavedSignatures && (
+              <SavedSignaturesStrip
+                variant="desktop"
+                signatures={savedSignatures}
+                applyingId={applyingSavedId}
+                requiredSlots={requiredSlots}
+                targetSlot={targetSlot}
+                onChangeTargetSlot={setTargetSlot}
+                onApply={(sig) => onApplySavedSignature(targetSlot, sig)}
+                onDelete={onDeleteSavedSignature}
+                onClearAll={onClearSavedSignatures}
+              />
+            )}
+
           <div className="flex flex-col items-center rounded-xl bg-paper-50 border border-paper-200 p-3.5">
             {qrDataUrl ? (
               <img
@@ -179,36 +232,81 @@ export const QrCodeCard: React.FC<QrCodeCardProps> = ({
           </div>
 
           {requiredSlots.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
+            <div className="space-y-1.5">
               {requiredSlots.map((slot) => {
-                const info = slots[String(slot) as '1' | '2'];
+                const slotKey = String(slot) as '1' | '2';
+                const info = slots[slotKey];
                 const signed = Boolean(info?.signed);
+                const isSavingThis = savingSlot === slot;
+                const currentStamp = info?.updated_at || 'signed';
+                const alreadySavedThis =
+                  signed && Boolean(savedSlotStamps[slotKey]) && savedSlotStamps[slotKey] === currentStamp;
+
                 return (
                   <div
                     key={slot}
-                    className={`flex-1 min-w-[115px] flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs ${
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs ${
                       signed
                         ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
                         : 'bg-paper-50 border-paper-200 text-ink-600'
                     }`}
                   >
-                    <span className="font-medium truncate">
-                      {slot === 1
-                        ? t.workspace.fieldLabels.signatureSlot1
-                        : t.workspace.fieldLabels.signatureSlot2}
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-[11px] shrink-0">
-                      {signed ? (
-                        <>
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>{t.workspace.mobileCard.slotStatusSigned}</span>
-                        </>
-                      ) : (
-                        <span className="text-ink-400">
-                          {t.workspace.mobileCard.slotStatusWaiting}
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="font-medium truncate">
+                        {slot === 1
+                          ? t.workspace.fieldLabels.signatureSlot1
+                          : t.workspace.fieldLabels.signatureSlot2}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[11px] shrink-0">
+                        {signed ? (
+                          <>
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>{t.workspace.mobileCard.slotStatusSigned}</span>
+                          </>
+                        ) : (
+                          <span className="text-ink-400">
+                            {t.workspace.mobileCard.slotStatusWaiting}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+
+                    {signed && storageAvailable && onSaveSlotToBrowser && (
+                      <div className="mt-1.5 pt-1.5 border-t border-emerald-200/70 flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-emerald-800/80 truncate">
+                          {t.localSignatures.privacyHint}
                         </span>
-                      )}
-                    </span>
+                        <button
+                          type="button"
+                          disabled={isSavingThis || savingSlot !== null}
+                          onClick={() => onSaveSlotToBrowser(slot)}
+                          title={t.localSignatures.saveSlotTitle}
+                          data-testid={`save-slot-${slot}-to-browser-btn`}
+                          className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border transition-colors disabled:opacity-60 ${
+                            alreadySavedThis
+                              ? 'bg-emerald-100/80 border-emerald-300 text-emerald-800'
+                              : 'bg-white hover:bg-emerald-50 border-emerald-300 text-emerald-900 shadow-sm'
+                          }`}
+                        >
+                          {isSavingThis ? (
+                            <>
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>{t.localSignatures.savingSlotBtn}</span>
+                            </>
+                          ) : alreadySavedThis ? (
+                            <>
+                              <BookmarkCheck className="w-3 h-3 text-emerald-700" />
+                              <span>{t.localSignatures.savedSlotBtn}</span>
+                            </>
+                          ) : (
+                            <>
+                              <BookmarkPlus className="w-3 h-3 text-accent" />
+                              <span>{t.localSignatures.saveSlotBtn}</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}

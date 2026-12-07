@@ -4,7 +4,7 @@ import { CheckCircle2, Loader2, PenLine, RefreshCw } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ExpiredView } from '../components/ExpiredView';
 import { PlacementPreview } from '../components/mobile/PlacementPreview';
-import { SignaturePad } from '../components/mobile/SignaturePad';
+import { SignaturePad, type SignatureOriginMeta } from '../components/mobile/SignaturePad';
 import { ToastContainer, type ToastMessage, type ToastTone } from '../components/Toast';
 import { t } from '../i18n/zh-CN';
 import {
@@ -13,6 +13,15 @@ import {
   postMobileStatus,
   submitMobileSignature,
 } from '../lib/api';
+import {
+  clearSavedSignatures,
+  deleteSavedSignature,
+  isLocalStorageAvailable,
+  listSavedSignatures,
+  saveLocalSignature,
+  touchSavedSignature,
+  type SavedLocalSignature,
+} from '../lib/localSignatureStore';
 import type { TrimmedSignature } from '../lib/signatureCanvas';
 import type { MobileSignData, SlotNumber } from '../types/api';
 
@@ -35,6 +44,17 @@ export const MobileSignPage: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [showSlotPicker, setShowSlotPicker] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const [storageAvailable] = useState(() => isLocalStorageAvailable());
+  const [savedSignatures, setSavedSignatures] = useState<SavedLocalSignature[]>(() =>
+    listSavedSignatures()
+  );
+  const [saveToBrowser, setSaveToBrowser] = useState(false);
+  const [pendingOrigin, setPendingOrigin] = useState<{
+    source: 'handwrite' | 'art';
+    label?: string;
+    fromSaved: boolean;
+  }>({ source: 'handwrite', fromSaved: false });
 
   const pushToast = useCallback((text: string, tone: ToastTone = 'info') => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -118,19 +138,94 @@ export const MobileSignPage: React.FC = () => {
     }
   }, [signToken]);
 
-  const handleNextToPreview = useCallback((trimmed: TrimmedSignature) => {
-    setTrimmedSig(trimmed);
+  const handleNextToPreview = useCallback(
+    (trimmed: TrimmedSignature, meta?: SignatureOriginMeta) => {
+      setTrimmedSig(trimmed);
+      setPendingOrigin({
+        source: meta?.source ?? 'handwrite',
+        label: meta?.label,
+        fromSaved: false,
+      });
+      setSaveToBrowser(false);
+      setStep('preview');
+    },
+    []
+  );
+
+  const handleSelectSavedSignature = useCallback((sig: SavedLocalSignature) => {
+    setSavedSignatures(touchSavedSignature(sig.id));
+    setTrimmedSig({
+      dataUrl: sig.dataUrl,
+      width: sig.width,
+      height: sig.height,
+    });
+    setPendingOrigin({
+      source: sig.source === 'art' ? 'art' : 'handwrite',
+      label: sig.label,
+      fromSaved: true,
+    });
+    setSaveToBrowser(false);
     setStep('preview');
   }, []);
+
+  const handleDeleteSavedSignature = useCallback(
+    (id: string) => {
+      setSavedSignatures(deleteSavedSignature(id));
+      pushToast(t.localSignatures.deletedToast, 'info');
+    },
+    [pushToast]
+  );
+
+  const handleClearSavedSignatures = useCallback(() => {
+    clearSavedSignatures();
+    setSavedSignatures([]);
+    pushToast(t.localSignatures.clearedToast, 'info');
+  }, [pushToast]);
 
   const handleSubmitSignature = async () => {
     if (!trimmedSig || !signToken) return;
     setSubmitting(true);
     try {
       await submitMobileSignature(signToken, activeSlot, trimmedSig.dataUrl);
+
+      if (saveToBrowser && !pendingOrigin.fromSaved) {
+        const defaultLabel =
+          pendingOrigin.source === 'art'
+            ? t.localSignatures.defaultLabels.artFallback
+            : activeSlot === 1
+              ? t.localSignatures.defaultLabels.slot1Handwrite
+              : t.localSignatures.defaultLabels.slot2Handwrite;
+        const saveRes = await saveLocalSignature({
+          dataUrl: trimmedSig.dataUrl,
+          width: trimmedSig.width,
+          height: trimmedSig.height,
+          source: pendingOrigin.source,
+          label: pendingOrigin.label || defaultLabel,
+        });
+        setSavedSignatures(saveRes.items);
+        if (saveRes.ok) {
+          pushToast(
+            saveRes.deduplicated
+              ? t.localSignatures.savedDedupToast
+              : t.localSignatures.savedSuccessToast,
+            'success'
+          );
+        } else {
+          pushToast(
+            saveRes.error === 'quota_exceeded'
+              ? t.localSignatures.quotaExceededToast
+              : saveRes.error === 'unavailable'
+                ? t.localSignatures.storageUnavailableToast
+                : t.localSignatures.saveFailedToast,
+            'warning'
+          );
+        }
+      }
+
       const nextSigned = Array.from(new Set<SlotNumber>([...signedSlots, activeSlot]));
       setSignedSlots(nextSigned);
       setTrimmedSig(null);
+      setSaveToBrowser(false);
 
       if (!resignOnlySlot) {
         const nextUnsigned = requiredSlots.find((s) => !nextSigned.includes(s));
@@ -164,6 +259,7 @@ export const MobileSignPage: React.FC = () => {
     setActiveSlot(slot);
     setResignOnlySlot(true);
     setTrimmedSig(null);
+    setSaveToBrowser(false);
     setShowSlotPicker(false);
     setStep('draw');
   };
@@ -238,6 +334,10 @@ export const MobileSignPage: React.FC = () => {
           requiredSlots={requiredSlots}
           onFirstStroke={handleFirstStroke}
           onNext={handleNextToPreview}
+          savedSignatures={savedSignatures}
+          onSelectSavedSignature={handleSelectSavedSignature}
+          onDeleteSavedSignature={handleDeleteSavedSignature}
+          onClearSavedSignatures={handleClearSavedSignatures}
         />
       )}
 
@@ -249,8 +349,12 @@ export const MobileSignPage: React.FC = () => {
           placements={placementsForSlot}
           trimmedSignature={trimmedSig}
           submitting={submitting}
+          canSaveToBrowser={storageAvailable && !pendingOrigin.fromSaved}
+          saveToBrowser={saveToBrowser}
+          onChangeSaveToBrowser={setSaveToBrowser}
           onResign={() => {
             setTrimmedSig(null);
+            setSaveToBrowser(false);
             setStep('draw');
           }}
           onSubmit={() => void handleSubmitSignature()}

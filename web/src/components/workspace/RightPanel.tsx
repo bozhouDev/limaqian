@@ -1,6 +1,7 @@
 import React from 'react';
 import { Calendar, CheckSquare, Layers, PenTool, Trash2, Type } from 'lucide-react';
 import { t } from '../../i18n/zh-CN';
+import type { SavedLocalSignature } from '../../lib/localSignatureStore';
 import type { FieldItem, SigningStatus, SlotNumber, SlotsMap } from '../../types/api';
 import { QrCodeCard } from '../QrCodeCard';
 
@@ -15,6 +16,15 @@ interface RightPanelProps {
   onDeleteField: (id: string) => void;
   onBeforeCopyOrOpenMobile: () => Promise<void>;
   onOpenArtSignature?: () => void;
+  savedSignatures?: SavedLocalSignature[];
+  storageAvailable?: boolean;
+  applyingSavedId?: string | null;
+  savingSlot?: SlotNumber | null;
+  savedSlotStamps?: Partial<Record<'1' | '2', string>>;
+  onApplySavedSignature?: (slot: SlotNumber, sig: SavedLocalSignature) => void;
+  onDeleteSavedSignature?: (id: string) => void;
+  onClearSavedSignatures?: () => void;
+  onSaveSlotToBrowser?: (slot: SlotNumber) => void;
 }
 
 const FIELD_ICON = {
@@ -35,6 +45,15 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onDeleteField,
   onBeforeCopyOrOpenMobile,
   onOpenArtSignature,
+  savedSignatures,
+  storageAvailable,
+  applyingSavedId,
+  savingSlot,
+  savedSlotStamps,
+  onApplySavedSignature,
+  onDeleteSavedSignature,
+  onClearSavedSignatures,
+  onSaveSlotToBrowser,
 }) => {
   const signatureFields = fields.filter((f) => f.type === 'signature');
   const requiredSlots = Array.from(
@@ -98,6 +117,15 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           highlighted={highlightQr}
           onBeforeCopyOrOpen={onBeforeCopyOrOpenMobile}
           onOpenArtSignature={onOpenArtSignature}
+          savedSignatures={savedSignatures}
+          storageAvailable={storageAvailable}
+          applyingSavedId={applyingSavedId}
+          savingSlot={savingSlot}
+          savedSlotStamps={savedSlotStamps}
+          onApplySavedSignature={onApplySavedSignature}
+          onDeleteSavedSignature={onDeleteSavedSignature}
+          onClearSavedSignatures={onClearSavedSignatures}
+          onSaveSlotToBrowser={onSaveSlotToBrowser}
         />
 
         {/* Placed Fields List */}

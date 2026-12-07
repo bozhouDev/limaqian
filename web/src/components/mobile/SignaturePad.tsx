@@ -9,6 +9,8 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { t } from '../../i18n/zh-CN';
+import { getArtSignatureStyle } from '../../lib/artSignature';
+import type { SavedLocalSignature } from '../../lib/localSignatureStore';
 import {
   computeStrokeWidth,
   exportTrimmedSignature,
@@ -18,16 +20,26 @@ import {
 } from '../../lib/signatureCanvas';
 import type { SlotNumber } from '../../types/api';
 import { ArtSignatureGenerator } from '../ArtSignatureGenerator';
+import { SavedSignaturesStrip } from '../SavedSignaturesStrip';
 
 type InkColor = '#000000' | '#0B3D91';
 type SignMode = 'handwrite' | 'art';
+
+export interface SignatureOriginMeta {
+  source: 'handwrite' | 'art';
+  label?: string;
+}
 
 interface SignaturePadProps {
   fileName: string;
   activeSlot: SlotNumber;
   requiredSlots: SlotNumber[];
   onFirstStroke: () => void;
-  onNext: (trimmed: TrimmedSignature) => void;
+  onNext: (trimmed: TrimmedSignature, meta?: SignatureOriginMeta) => void;
+  savedSignatures?: SavedLocalSignature[];
+  onSelectSavedSignature?: (sig: SavedLocalSignature) => void;
+  onDeleteSavedSignature?: (id: string) => void;
+  onClearSavedSignatures?: () => void;
 }
 
 export const SignaturePad: React.FC<SignaturePadProps> = ({
@@ -36,6 +48,10 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
   requiredSlots,
   onFirstStroke,
   onNext,
+  savedSignatures = [],
+  onSelectSavedSignature,
+  onDeleteSavedSignature,
+  onClearSavedSignatures,
 }) => {
   const [signMode, setSignMode] = useState<SignMode>('handwrite');
   const [inkColor, setInkColor] = useState<InkColor>('#000000');
@@ -271,7 +287,7 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
     const trimmed = exportTrimmedSignature(strokesRef.current, width, height);
     if (!trimmed) return;
     setRotatedFullscreen(false);
-    onNext(trimmed);
+    onNext(trimmed, { source: 'handwrite' });
   };
 
   const slotIdx = Math.max(1, requiredSlots.indexOf(activeSlot) + 1);
@@ -420,6 +436,24 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
         </div>
       </header>
 
+      {/* One-tap reuse strip for browser-local saved signatures (hidden in compact landscape) */}
+      {!compactBar &&
+        savedSignatures.length > 0 &&
+        onSelectSavedSignature &&
+        onDeleteSavedSignature &&
+        onClearSavedSignatures && (
+          <SavedSignaturesStrip
+            variant="mobile"
+            signatures={savedSignatures}
+            onApply={(sig) => {
+              setRotatedFullscreen(false);
+              onSelectSavedSignature(sig);
+            }}
+            onDelete={onDeleteSavedSignature}
+            onClearAll={onClearSavedSignatures}
+          />
+        )}
+
       {signMode === 'art' ? (
         <ArtSignatureGenerator
           key={activeSlot}
@@ -427,9 +461,13 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
           submitLabel={t.mobile.nextBtn}
           submitTestId="mobile-next-btn"
           onFirstInput={notifyWritingOnce}
-          onGenerate={(trimmed) => {
+          onGenerate={(trimmed, meta) => {
             setRotatedFullscreen(false);
-            onNext(trimmed);
+            const styleName = getArtSignatureStyle(meta.styleId).name;
+            const label = meta.text
+              ? `${meta.text} · ${styleName}`
+              : t.localSignatures.defaultLabels.artFallback;
+            onNext(trimmed, { source: 'art', label });
           }}
         />
       ) : (

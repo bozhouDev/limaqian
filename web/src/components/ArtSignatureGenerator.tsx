@@ -23,7 +23,7 @@ import type { TrimmedSignature } from '../lib/signatureCanvas';
 
 const MAX_NAME_LENGTH = 20;
 
-interface ArtSignatureMeta {
+export interface ArtSignatureMeta {
   text: string;
   styleId: string;
   color: ArtInkColor;
@@ -40,6 +40,8 @@ export interface ArtSignatureGeneratorProps {
   onGenerate: (trimmed: TrimmedSignature, meta: ArtSignatureMeta) => void | Promise<void>;
   /** Optional desktop-only cancel button handler rendered beside submit */
   onCancel?: () => void;
+  /** Optional content rendered directly above the action footer (e.g. opt-in save checkbox) */
+  beforeFooter?: React.ReactNode;
 }
 
 interface StyleCardPreviewProps {
@@ -194,6 +196,7 @@ export const ArtSignatureGenerator: React.FC<ArtSignatureGeneratorProps> = ({
   onFirstInput,
   onGenerate,
   onCancel,
+  beforeFooter,
 }) => {
   const defaultStyle = ART_SIGNATURE_STYLES[0];
 
@@ -719,6 +722,8 @@ export const ArtSignatureGenerator: React.FC<ArtSignatureGeneratorProps> = ({
           </div>
         )}
       </div>
+
+      {beforeFooter}
 
       {/* Bottom Action Bar */}
       {isMobile ? (

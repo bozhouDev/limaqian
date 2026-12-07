@@ -1,37 +1,61 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Sparkles, X } from 'lucide-react';
 import { t } from '../../i18n/zh-CN';
+import { getArtSignatureStyle } from '../../lib/artSignature';
 import type { TrimmedSignature } from '../../lib/signatureCanvas';
 import type { SlotNumber, SlotsMap } from '../../types/api';
-import { ArtSignatureGenerator } from '../ArtSignatureGenerator';
+import { ArtSignatureGenerator, type ArtSignatureMeta } from '../ArtSignatureGenerator';
+
+export interface ArtApplyOptions {
+  saveToBrowser?: boolean;
+  label?: string;
+}
 
 interface ArtSignatureModalProps {
   open: boolean;
   requiredSlots: SlotNumber[];
   slots: SlotsMap;
+  storageAvailable?: boolean;
   onClose: () => void;
-  onApply: (slot: SlotNumber, trimmed: TrimmedSignature) => Promise<void>;
+  onApply: (
+    slot: SlotNumber,
+    trimmed: TrimmedSignature,
+    options?: ArtApplyOptions
+  ) => Promise<void>;
 }
 
 export const ArtSignatureModal: React.FC<ArtSignatureModalProps> = ({
   open,
   requiredSlots,
   slots,
+  storageAvailable = false,
   onClose,
   onApply,
 }) => {
   const [selectedSlot, setSelectedSlot] = useState<SlotNumber>(1);
+  const [saveToBrowser, setSaveToBrowser] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Pick the first unsigned slot when opening modal
+  // Pick the first unsigned slot and reset opt-in checkbox ONLY when modal opens
+  // (avoids resetting user selection during 3-second background workspace polling)
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
+    setSaveToBrowser(false);
     const list: SlotNumber[] = requiredSlots.length > 0 ? requiredSlots : [1];
     const firstUnsigned = list.find((s) => !slots[String(s) as '1' | '2']?.signed);
     setSelectedSlot(firstUnsigned ?? list[0]);
-  }, [open, requiredSlots, slots]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const list: SlotNumber[] = requiredSlots.length > 0 ? requiredSlots : [1];
+    if (!list.includes(selectedSlot)) {
+      setSelectedSlot(list[0]);
+    }
+  }, [open, requiredSlots, selectedSlot]);
 
   useEffect(() => {
     if (!open) return;
@@ -49,11 +73,15 @@ export const ArtSignatureModal: React.FC<ArtSignatureModalProps> = ({
   const availableSlots: SlotNumber[] = requiredSlots.length > 0 ? requiredSlots : [1];
   const isMultiSlot = availableSlots.length > 1;
 
-  const handleGenerate = async (trimmed: TrimmedSignature) => {
+  const handleGenerate = async (trimmed: TrimmedSignature, meta: ArtSignatureMeta) => {
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      await onApply(selectedSlot, trimmed);
+      const styleName = getArtSignatureStyle(meta.styleId).name;
+      const label = meta.text
+        ? `${meta.text} · ${styleName}`
+        : t.localSignatures.defaultLabels.artFallback;
+      await onApply(selectedSlot, trimmed, { saveToBrowser, label });
     } catch (err) {
       const msg =
         err instanceof Error && err.message ? err.message : t.artSign.applyFailed;
@@ -184,6 +212,28 @@ export const ArtSignatureModal: React.FC<ArtSignatureModalProps> = ({
           submitTestId="art-apply-btn"
           onGenerate={handleGenerate}
           onCancel={onClose}
+          beforeFooter={
+            storageAvailable ? (
+              <div className="shrink-0 bg-white border-t border-paper-200 px-5 sm:px-6 py-2.5">
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={saveToBrowser}
+                    disabled={submitting}
+                    onChange={(e) => setSaveToBrowser(e.target.checked)}
+                    data-testid="art-save-to-browser-checkbox"
+                    className="w-4 h-4 rounded border-paper-300 text-accent accent-[#1E3A8A] focus:ring-accent cursor-pointer"
+                  />
+                  <span className="text-xs font-medium text-ink-800">
+                    {t.localSignatures.artOptInLabel}
+                  </span>
+                  <span className="hidden sm:inline text-[11px] text-ink-400">
+                    · {t.localSignatures.privacyHint}
+                  </span>
+                </label>
+              </div>
+            ) : undefined
+          }
         />
       </div>
     </div>
