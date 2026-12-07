@@ -1,0 +1,59 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #f6f5f2;
+    color: #111827;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Subtle warm-paper scrollbar */
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #d6d3cb;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #b8b3a8;
+  }
+}
+
+.paper-grid-bg {
+  background-color: #f6f5f2;
+  background-image: radial-gradient(rgba(17, 24, 39, 0.045) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.signature-guide-bg {
+  background-color: #ffffff;
+  background-image: linear-gradient(
+      to bottom,
+      transparent calc(72% - 1px),
+      rgba(30, 58, 138, 0.14) calc(72% - 1px),
+      rgba(30, 58, 138, 0.14) 72%,
+      transparent 72%
+    );
+}
+
+.safe-area-bottom {
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+
+.safe-area-top {
+  padding-top: max(10px, env(safe-area-inset-top));
+}
+
+.break-anywhere {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}

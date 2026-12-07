@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+server/.venv/
+server/data/
+tests/e2e/.venv/
+tests/e2e/out/
+tests/e2e/fixtures/
+
+# Node / Web
+node_modules/
+web/dist/
+.vite/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+.env
+.env.local
+
+# Logs & temp
+*.log
+tmp/

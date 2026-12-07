@@ -1,0 +1,19 @@
+services:
+  quicksign:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${QUICKSIGN_PORT:-8000}:8000"
+    environment:
+      QUICKSIGN_PUBLIC_URL: "${QUICKSIGN_PUBLIC_URL:-}"
+      QUICKSIGN_DATA_DIR: "/data/sessions"
+      QUICKSIGN_SESSION_TTL_SECONDS: "${QUICKSIGN_SESSION_TTL_SECONDS:-86400}"
+      QUICKSIGN_RATE_LIMIT_SESSIONS_PER_HOUR: "${QUICKSIGN_RATE_LIMIT_SESSIONS_PER_HOUR:-60}"
+      QUICKSIGN_MAX_CONCURRENT_EXPORTS: "${QUICKSIGN_MAX_CONCURRENT_EXPORTS:-4}"
+    volumes:
+      - quicksign_data:/data/sessions
+    restart: unless-stopped
+
+volumes:
+  quicksign_data:
